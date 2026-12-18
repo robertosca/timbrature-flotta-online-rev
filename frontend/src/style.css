@@ -110,3 +110,33 @@
   width: 100%;
   min-height: 320px;
 }
+
+
+/* Registro personale: schede a larghezza fluida, senza tabelle orizzontali. */
+.mie-ore-toggle{display:flex;justify-content:space-between;align-items:center;width:100%;margin-top:18px;text-align:left}
+.mie-ore{margin-top:10px;padding:16px;border:1px solid var(--line);border-radius:20px;display:grid;gap:12px;min-width:0;background:#f4f7fb}
+.mie-ore-toolbar{display:grid;grid-template-columns:44px minmax(0,1fr) 44px;align-items:center;gap:8px}
+.mie-ore-toolbar button{min-height:44px;padding:4px;font-size:26px}
+.mie-ore-mese{font-size:17px;text-align:center;text-transform:capitalize}
+.mie-ore-controls{display:flex;flex-wrap:wrap;gap:8px;align-items:end}
+.mie-ore-controls label{flex:1;min-width:0;display:grid;gap:4px;margin:0}
+.mie-ore-controls input{min-width:0;padding:11px 8px}
+.mie-ore-total{display:grid;gap:4px;background:var(--blue);color:#fff;border-radius:16px;padding:18px}
+.mie-ore-total strong{font-size:42px;font-variant-numeric:tabular-nums;line-height:1.15}
+.mie-ore-total span{font-size:13px}
+.mie-ore-note{margin:0;font-size:13px}
+.mie-ore-filter{display:flex;align-items:center;gap:8px;margin:0}
+.mie-ore-filter input{width:20px;height:20px;flex-shrink:0}
+.mie-ore-days{display:grid;gap:8px;min-width:0}
+.mie-ore-day{background:#fff;border:1px solid var(--line);border-radius:14px;padding:12px;display:grid;gap:8px;min-width:0}
+.mie-ore-day.has-anomaly{border-color:#f6b6b3}
+.mie-ore-day-head,.mie-ore-turn{display:flex;justify-content:space-between;align-items:start;gap:8px}
+.mie-ore-day-head strong:first-child{text-transform:capitalize;overflow-wrap:anywhere;min-width:0}
+.mie-ore-day-head strong:last-child{white-space:nowrap;font-size:21px;color:var(--blue);font-variant-numeric:tabular-nums}
+.mie-ore-turn{border-top:1px solid var(--line);padding-top:8px;font-size:14px}
+.mie-ore-turn>div{display:grid;gap:3px;min-width:0;overflow-wrap:anywhere}
+.mie-ore-turn>div span{color:var(--muted)}
+.mie-ore-turn>b{white-space:nowrap;font-variant-numeric:tabular-nums}
+.mie-ore-status{font-size:12px;font-weight:700;text-align:right}
+.mie-ore-status.ongoing{color:var(--green)}.mie-ore-status.warning{color:var(--red)}
+@media(max-width:480px){.worker-shell{padding:10px}.worker-card{width:100%;padding:16px}.mie-ore{padding:12px}.mie-ore-controls button{padding:10px}.mie-ore-day{padding:10px}.mie-ore-total strong{font-size:36px}}

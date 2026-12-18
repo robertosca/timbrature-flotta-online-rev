@@ -46,7 +46,7 @@ def calcola_ore(ingresso, uscita, pausa_auto=True):
     ore = (uscita - ingresso).total_seconds() / 3600
     if pausa_auto and ore > 6:
         ore -= 1
-    return round(max(ore, 0), 2)
+    return max(ore, 0)
 
 def registra_log_sicurezza(db: Session, operaio_id, cantiere_id, evento, latitudine=None, longitudine=None, distanza=None, accuratezza_gps=None, note=None):
     log = LogSicurezza(
@@ -61,3 +61,4 @@ def registra_log_sicurezza(db: Session, operaio_id, cantiere_id, evento, latitud
     )
     db.add(log)
     db.commit()
+

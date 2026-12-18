@@ -1,13 +1,22 @@
 from datetime import datetime, timedelta
+import os
+import secrets
 from jose import jwt, JWTError
 from passlib.context import CryptContext
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
-from .database import get_db
+from .database import get_db, DATABASE_URL
 from .models import User
 
-SECRET_KEY = "CAMBIA_QUESTA_CHIAVE_IN_PRODUZIONE_2026"
+SECRET_KEY = os.getenv("JWT_SECRET_KEY")
+if not SECRET_KEY:
+    if not DATABASE_URL.startswith("sqlite") or os.getenv("RENDER"):
+        raise RuntimeError("Impostare JWT_SECRET_KEY prima di avviare il backend online")
+    # Solo per le prove locali: le sessioni scadono al riavvio del processo.
+    SECRET_KEY = secrets.token_urlsafe(48)
+if len(SECRET_KEY) < 32 or SECRET_KEY == "CAMBIA_QUESTA_CHIAVE_IN_PRODUZIONE_2026":
+    raise RuntimeError("JWT_SECRET_KEY deve essere una nuova chiave casuale di almeno 32 caratteri")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_HOURS = 12
 
@@ -41,3 +50,4 @@ def require_admin(user: User = Depends(get_current_user)) -> User:
     if user.ruolo != "admin":
         raise HTTPException(status_code=403, detail="Accesso riservato amministratore")
     return user
+

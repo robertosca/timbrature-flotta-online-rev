@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Depends, HTTPException
+from fastapi import FastAPI, Depends, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
@@ -7,7 +7,9 @@ from zoneinfo import ZoneInfo
 from calendar import monthrange
 from io import BytesIO
 from openpyxl import Workbook
+from openpyxl.utils import get_column_letter
 from .database import Base, engine, get_db
+from .durate import ore_nette, hhmm, somma_ore, durata_excel
 from .models import User, Cantiere, Assegnazione, Timbratura, PresenzaGiornaliera, LogSicurezza, VehicleTrip
 from .schemas import LoginInput, UserCreate, CantiereCreate, AssegnazioneCreate, TimbraturaInput
 from .security import hash_password, verify_password, create_access_token, get_current_user, require_admin
@@ -212,6 +214,61 @@ def cantieri_assegnati(db: Session = Depends(get_db), user: User = Depends(get_c
     ).all()
     return rows
 
+@app.get("/operaio/mie-ore")
+def mie_ore(response: Response, periodo: str | None = None, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    """Registro personale, in sola lettura. L'identità proviene dal token."""
+    if user.ruolo != "operaio":
+        raise HTTPException(403, "Accesso riservato all'operaio")
+    response.headers["Cache-Control"] = "private, no-store"
+    oggi = now_italy().date()
+    if periodo is None:
+        periodo = oggi.strftime("%Y-%m")
+    try:
+        inizio = date.fromisoformat(periodo + "-01")
+        if inizio.isoformat()[:7] != periodo:
+            raise ValueError()
+    except (ValueError, TypeError):
+        raise HTTPException(400, "Periodo non valido: usare AAAA-MM")
+    if inizio > oggi:
+        raise HTTPException(400, "Non è possibile consultare un mese futuro")
+    fine = min(date(inizio.year, inizio.month, monthrange(inizio.year, inizio.month)[1]), oggi)
+    # Il filtro per operaio è obbligatorio e non modificabile dal client.
+    righe = (db.query(PresenzaGiornaliera, Cantiere.nome)
+             .outerjoin(Cantiere, Cantiere.id == PresenzaGiornaliera.cantiere_id)
+             .filter(PresenzaGiornaliera.operaio_id == user.id,
+                     PresenzaGiornaliera.data >= inizio,
+                     PresenzaGiornaliera.data <= fine)
+             .order_by(PresenzaGiornaliera.data, PresenzaGiornaliera.ingresso, PresenzaGiornaliera.id)
+             .all())
+    giorni = {inizio + timedelta(days=i): [] for i in range((fine - inizio).days + 1)}
+    for p, nome in righe:
+        completo = bool(p.valida and p.ingresso and p.uscita)
+        aperto = bool(p.valida and p.ingresso and not p.uscita and p.data == oggi)
+        stato = "completo" if completo else ("in_corso" if aperto else "anomalia")
+        ore = ore_nette(p)
+        giorni[p.data].append({
+            "id": p.id, "cantiere": nome or "Cantiere non disponibile",
+            "ingresso": p.ingresso, "uscita": p.uscita, "stato": stato,
+            "ore": ore, "ore_hhmm": hhmm(ore) if completo else None,
+        })
+    dettaglio = []
+    for giorno, turni in giorni.items():
+        ore = somma_ore(t["ore"] for t in turni)
+        dettaglio.append({
+            "data": giorno, "turni": turni, "ore": ore, "ore_hhmm": hhmm(ore),
+            "in_corso": any(t["stato"] == "in_corso" for t in turni),
+            "anomalia": any(t["stato"] == "anomalia" for t in turni),
+        })
+    totale = somma_ore(t["ore"] for turni in giorni.values() for t in turni)
+    return {
+        "periodo": periodo, "mese_corrente": oggi.strftime("%Y-%m"), "oggi": oggi,
+        "totale_ore": totale, "totale_ore_hhmm": hhmm(totale),
+        "giorni_lavorati": sum(any(t["stato"] == "completo" for t in g["turni"]) for g in dettaglio),
+        "giorni_anomalia": sum(g["anomalia"] for g in dettaglio),
+        "giorni": dettaglio,
+    }
+
+
 def ripartisci_pausa_giornaliera(turni, pausa=60):
     gruppi = {}
     for t in turni:
@@ -234,7 +291,7 @@ def ripartisci_pausa_giornaliera(turni, pausa=60):
         for t in ts:
             detrazione = min(restante, lordi[t.id])
             restante -= detrazione
-            t.ore_lavorate = round((lordi[t.id] - detrazione) / 3600, 2)
+            t.ore_lavorate = (lordi[t.id] - detrazione) / 3600
             t.note = f"Turno completo - pausa detratta: {detrazione / 60:.2f} min"
 
 @app.post("/timbrature/timbra")
@@ -343,6 +400,7 @@ def presenze(data: str | None = None, db: Session = Depends(get_db), admin: User
             "ingresso": p.ingresso,
             "uscita": p.uscita,
             "ore_lavorate": p.ore_lavorate,
+            "ore_lavorate_hhmm": hhmm(ore_nette(p)) if p.valida and p.ingresso and p.uscita else None,
             "valida": p.valida,
             "note": p.note,
         })
@@ -441,11 +499,13 @@ def report_mensile(
             "ingresso": p.ingresso,
             "uscita": p.uscita,
             "ore_lavorate": p.ore_lavorate,
+            "ore_lavorate_hhmm": hhmm(ore_nette(p)) if p.valida and p.ingresso and p.uscita else None,
             "note": p.note,
         })
 
     return {
-        "totale_ore": round(sum(p.ore_lavorate or 0 for p in presenze if p.valida and p.ingresso and p.uscita), 2),
+        "totale_ore": somma_ore(ore_nette(p) for p in presenze),
+        "totale_ore_hhmm": hhmm(somma_ore(ore_nette(p) for p in presenze)),
         "giorni": giorni
     }
 
@@ -456,12 +516,15 @@ def export_presenze(operaio_id: int, mese: int, anno: int, db: Session = Depends
     presenze = db.query(PresenzaGiornaliera).filter(PresenzaGiornaliera.operaio_id == operaio_id, PresenzaGiornaliera.data >= start, PresenzaGiornaliera.data <= end).order_by(PresenzaGiornaliera.data).all()
     wb = Workbook(); ws = wb.active; ws.title = "Presenze"
     ws.append(["Report presenze mensile"]); ws.append([f"Operaio: {operaio.nome} {operaio.cognome}" if operaio else ""]); ws.append([f"Mese: {mese}/{anno}"]); ws.append([])
-    ws.append(["Data", "Cantiere ID", "Ingresso", "Uscita", "Ore", "Validità", "Note"])
-    totale = 0
+    ws.append(["Data", "Cantiere ID", "Ingresso", "Uscita", "Ore nette (h:mm)", "Validità", "Note"])
+    totale = somma_ore(ore_nette(p) for p in presenze)
     for p in presenze:
-        ore = (p.ore_lavorate or 0) if p.valida and p.ingresso and p.uscita else 0; totale += ore
+        ore = ore_nette(p)
         ws.append([p.data.strftime("%d/%m/%Y"), p.cantiere_id, p.ingresso.strftime("%H:%M") if p.ingresso else "", p.uscita.strftime("%H:%M") if p.uscita else "", ore, "OK" if p.valida else "ANOMALIA", p.note or ""])
-    ws.append([]); ws.append(["Totale ore", round(totale, 2)])
+        durata_excel(ws.cell(ws.max_row, 5), ore)
+    ws.append([]); ws.append(["Totale ore", totale]); durata_excel(ws.cell(ws.max_row, 2), totale)
+    ws.column_dimensions["E"].width = 22
+    ws.column_dimensions["B"].width = 18
     stream = BytesIO(); wb.save(stream); stream.seek(0)
     filename = f"presenze_{operaio.cognome if operaio else operaio_id}_{mese}_{anno}.xlsx"
     return StreamingResponse(stream, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": f"attachment; filename={filename}"})
@@ -887,49 +950,65 @@ def registro_presenze(dal: date, al: date, operaio_id: int | None = None, cantie
     q = db.query(PresenzaGiornaliera, User, Cantiere).join(User, User.id == PresenzaGiornaliera.operaio_id).join(Cantiere, Cantiere.id == PresenzaGiornaliera.cantiere_id).filter(PresenzaGiornaliera.data >= dal, PresenzaGiornaliera.data <= al)
     if operaio_id: q = q.filter(User.id == operaio_id)
     if cantiere_id: q = q.filter(Cantiere.id == cantiere_id)
-    return [{"id":p.id,"operaio_id":u.id,"operaio":f"{u.cognome} {u.nome}","cantiere_id":c.id,"cantiere":c.nome,"data":p.data,"ingresso":p.ingresso,"uscita":p.uscita,"ore":round(p.ore_lavorate or 0,2) if p.valida and p.ingresso and p.uscita else 0,"anomalia":not bool(p.valida and p.ingresso and p.uscita),"note":p.note} for p,u,c in q.order_by(User.cognome, User.nome, PresenzaGiornaliera.data, PresenzaGiornaliera.ingresso).all()]
+    return [{"id":p.id,"operaio_id":u.id,"operaio":f"{u.cognome} {u.nome}","cantiere_id":c.id,"cantiere":c.nome,"data":p.data,"ingresso":p.ingresso,"uscita":p.uscita,"ore":ore_nette(p),"ore_hhmm":hhmm(ore_nette(p)),"anomalia":not bool(p.valida and p.ingresso and p.uscita),"note":p.note} for p,u,c in q.order_by(User.cognome, User.nome, PresenzaGiornaliera.data, PresenzaGiornaliera.ingresso).all()]
 
 @app.get("/admin/registro-export")
 def registro_export(dal: date, al: date, operaio_id: int | None = None, cantiere_id: int | None = None, soglia: float = 8, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
     rows = registro_presenze(dal, al, operaio_id, cantiere_id, db, admin)
     if not 0 <= soglia <= 24: raise HTTPException(400,"Soglia non valida")
     wb = Workbook(); ws = wb.active; ws.title = "Dettaglio"
-    ws.append(["Operaio", "Cantiere", "Data", "Ingresso", "Uscita", "Ore nette", "Anomalia", "Note"])
+    ws.append(["Operaio", "Cantiere", "Data", "Ingresso", "Uscita", "Ore nette (h:mm)", "Anomalia", "Note"])
     for r in rows:
         ws.append([r["operaio"],r["cantiere"],str(r["data"]),str(r["ingresso"] or ""),str(r["uscita"] or ""),r["ore"],"SI" if r["anomalia"] else "NO",r["note"] or ""])
+        durata_excel(ws.cell(ws.max_row, 6), r["ore"])
     ws.freeze_panes = "C2"; ws.auto_filter.ref = ws.dimensions
-    rie = wb.create_sheet("Operai e cantieri"); rie.append(["Operaio","Cantiere","Ore nette"])
+    rie = wb.create_sheet("Operai e cantieri"); rie.append(["Operaio","Cantiere","Ore nette (h:mm)"])
     totals = {}
     for r in rows:
-        k=(r["operaio_id"],r["cantiere_id"],r["operaio"],r["cantiere"]); totals[k]=totals.get(k,0)+r["ore"]
-    for k,v in totals.items(): rie.append([k[2],k[3],round(v,2)])
-    cal=wb.create_sheet("Calendario"); days=[dal+timedelta(days=i) for i in range((al-dal).days+1)]; cal.append(["Operaio"]+[str(d) for d in days]+["Totale"])
+        k=(r["operaio_id"],r["cantiere_id"],r["operaio"],r["cantiere"]); totals.setdefault(k,[]).append(r["ore"])
+    for k,v in totals.items():
+        ore = somma_ore(v); rie.append([k[2],k[3],ore]); durata_excel(rie.cell(rie.max_row,3),ore)
+    cal=wb.create_sheet("Calendario"); days=[dal+timedelta(days=i) for i in range((al-dal).days+1)]; cal.append(["Operaio"]+[str(d) for d in days]+["Totale (h:mm)"])
     for uid in sorted({r["operaio_id"] for r in rows}):
-        rr=[r for r in rows if r["operaio_id"]==uid]; cal.append([rr[0]["operaio"]]+[round(sum(r["ore"] for r in rr if r["data"]==d),2) if any(r["data"]==d for r in rr) else None for d in days]+[round(sum(r["ore"] for r in rr),2)])
+        rr=[r for r in rows if r["operaio_id"]==uid]
+        valori=[somma_ore(r["ore"] for r in rr if r["data"]==d) if any(r["data"]==d for r in rr) else None for d in days]+[somma_ore(r["ore"] for r in rr)]
+        cal.append([rr[0]["operaio"]]+valori)
+        for col, ore in enumerate(valori, 2): durata_excel(cal.cell(cal.max_row,col),ore)
     cal.freeze_panes="B2"
     costi={(c.operaio_id,c.mese):c.costo for c in db.query(CostoPaghe).all()}
-    cost=wb.create_sheet("Costi per cantiere"); cost.append(["Operaio","Cantiere","Mese","Ore nette","Tariffa EUR/h","Costo stimato EUR"])
+    cost=wb.create_sheet("Costi per cantiere"); cost.append(["Operaio","Cantiere","Mese","Ore nette (h:mm)","Tariffa EUR/h","Costo stimato EUR","Ore decimali (calcolo)"])
     gruppi={}
     for r in rows:
-        k=(r["operaio_id"],r["operaio"],r["cantiere"],r["data"].strftime("%Y-%m")); gruppi[k]=gruppi.get(k,0)+r["ore"]
-    for (uid,nome,site,mese),ore in gruppi.items():
-        tariffa=costi.get((uid,mese)); cost.append([nome,site,mese,round(ore,2),tariffa,round(ore*tariffa,2) if tariffa is not None else None])
-    ass=wb.create_sheet("Assenze"); ass.append(["Operaio","Data","Causale","Ore","Pausa personalizzata min"])
+        k=(r["operaio_id"],r["operaio"],r["cantiere"],r["data"].strftime("%Y-%m")); gruppi.setdefault(k,[]).append(r["ore"])
+    for (uid,nome,site,mese),valori in gruppi.items():
+        ore = somma_ore(valori)
+        tariffa=costi.get((uid,mese)); cost.append([nome,site,mese,ore,tariffa,round(ore*tariffa,2) if tariffa is not None else None,ore])
+        durata_excel(cost.cell(cost.max_row,4),ore)
+        for col in (5,6): cost.cell(cost.max_row,col).number_format = "0.00"
+        cost.cell(cost.max_row,7).number_format = "0.000000"
+    ass=wb.create_sheet("Assenze"); ass.append(["Operaio","Data","Causale","Ore (h:mm)","Pausa personalizzata min"])
     q=db.query(GiornoPaghe,User).join(User,User.id==GiornoPaghe.operaio_id).filter(GiornoPaghe.data>=dal,GiornoPaghe.data<=al)
     if operaio_id: q=q.filter(User.id==operaio_id)
     if not cantiere_id:
-        for g,u in q.all(): ass.append([f"{u.cognome} {u.nome}",str(g.data),g.assenza,g.ore_assenza,g.pausa])
-    stra=wb.create_sheet("Ordinarie e straordinarie"); stra.append(["Operaio","Data","Ore nette","Ordinarie indicative","Straordinarie indicative","Soglia giornaliera"])
+        for g,u in q.all():
+            ass.append([f"{u.cognome} {u.nome}",str(g.data),g.assenza,g.ore_assenza,g.pausa]); durata_excel(ass.cell(ass.max_row,4),g.ore_assenza)
+    stra=wb.create_sheet("Ordinarie e straordinarie"); stra.append(["Operaio","Data","Ore nette (h:mm)","Ordinarie indicative (h:mm)","Straordinarie indicative (h:mm)","Soglia giornaliera (h:mm)"])
     if not cantiere_id:
         giornaliere={}
         for r in rows:
-            k=(r["operaio_id"],r["operaio"],r["data"]); giornaliere[k]=giornaliere.get(k,0)+r["ore"]
-        for (_,nome,d),ore in giornaliere.items(): stra.append([nome,str(d),round(ore,2),round(min(ore,soglia),2),round(max(0,ore-soglia),2),soglia])
+            k=(r["operaio_id"],r["operaio"],r["data"]); giornaliere.setdefault(k,[]).append(r["ore"])
+        for (_,nome,d),valori in giornaliere.items():
+            ore = somma_ore(valori); valori_ore = [ore,min(ore,soglia),max(0,ore-soglia),soglia]
+            stra.append([nome,str(d)]+valori_ore)
+            for col, valore in enumerate(valori_ore,3): durata_excel(stra.cell(stra.max_row,col),valore)
     else:
         ass.append(["Assenze non attribuite a un cantiere"]); stra.append(["Selezionare tutti i cantieri per il calcolo giornaliero"])
 
     for sheet in wb:
-        for cell in sheet[1]: cell.font=__import__('openpyxl').styles.Font(bold=True)
+        for cell in sheet[1]:
+            cell.font=__import__('openpyxl').styles.Font(bold=True)
+            sheet.column_dimensions[get_column_letter(cell.column)].width = max(13, len(str(cell.value or "")) + 3)
+        sheet.column_dimensions["A"].width = 27
         for row in sheet:
             for cell in row:
                 if cell.data_type == 'f': cell.data_type='s'
@@ -1034,3 +1113,4 @@ def assenze_multiple(uid:int, data:dict, db:Session=Depends(get_db), admin:User=
         if data.get("solo_feriali",True) and d.weekday()>=5: continue
         modifica_giorno_impl(uid,d,{**data,"pausa":pausa_giorno(db,uid,d)},db,admin); n+=1
     db.commit(); return {"ok":True,"giorni":n}
+
