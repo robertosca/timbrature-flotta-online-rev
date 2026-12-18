@@ -1114,3 +1114,9 @@ def assenze_multiple(uid:int, data:dict, db:Session=Depends(get_db), admin:User=
         modifica_giorno_impl(uid,d,{**data,"pausa":pausa_giorno(db,uid,d)},db,admin); n+=1
     db.commit(); return {"ok":True,"giorni":n}
 
+
+
+# CIGO: solo amministratore, tabelle create con migrazione separata.
+from .cigo import router as cigo_router, scheduler as cigo_scheduler
+app.include_router(cigo_router)
+app.include_router(cigo_scheduler)

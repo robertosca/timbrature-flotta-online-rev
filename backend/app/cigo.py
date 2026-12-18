@@ -1,0 +1,339 @@
+"""Modulo amministratore indipendente dalle timbrature e dalle paghe."""
+from datetime import date, datetime, timedelta, timezone
+from calendar import monthrange
+from io import BytesIO
+from typing import Literal
+import json
+import math
+import logging
+from hashlib import sha256
+import os
+import secrets
+from fastapi import APIRouter, Depends, HTTPException, Response, UploadFile, File, Header
+from pydantic import BaseModel, Field, model_validator
+from sqlalchemy import Column, Integer, Float, String, Date, Text, BigInteger, Boolean, LargeBinary, ForeignKey, UniqueConstraint
+from sqlalchemy.orm import Session
+from openpyxl import Workbook
+from .database import Base, get_db
+from .models import Cantiere, User, Assegnazione, PresenzaGiornaliera
+from .security import require_admin
+from .durate import ore_nette
+from .cigo_meteo import ROME, UTC, SOURCE, DOC, ORIGIN, REGIONAL, THRESHOLDS, day_hours, local_interval, assess, last_hour, sample_radar
+
+router=APIRouter(prefix="/admin/cigo",dependencies=[Depends(require_admin)],tags=["CIGO – meteo"])
+log=logging.getLogger(__name__)
+
+class Config(Base):
+    __tablename__="cigo_config"
+    cantiere_id=Column(Integer,ForeignKey("cantieri.id"),primary_key=True)
+    enabled=Column(Boolean,nullable=False)
+    categoria=Column(String(24),nullable=False)
+    inizio=Column(String(5),nullable=False)
+    fine=Column(String(5),nullable=False)
+    soglia_mm=Column(Float,nullable=True)
+    fonte_regionale=Column(String(24),nullable=False)
+
+class Observation(Base):
+    __tablename__="cigo_meteo_ore"
+    id=Column(Integer,primary_key=True)
+    cantiere_id=Column(Integer,ForeignKey("cantieri.id"),nullable=False)
+    end_utc=Column(BigInteger,nullable=False)
+    mm=Column(Float,nullable=True)
+    lat=Column(Float,nullable=False)
+    lon=Column(Float,nullable=False)
+    raster=Column(String(150),nullable=False)
+    sha256=Column(String(64),nullable=False)
+    acquired=Column(String(40),nullable=False)
+    __table_args__=(UniqueConstraint("cantiere_id","end_utc"),)
+
+class Review(Base):
+    __tablename__="cigo_giornate"
+    id=Column(Integer,primary_key=True)
+    cantiere_id=Column(Integer,ForeignKey("cantieri.id"),nullable=False)
+    giorno=Column(Date,nullable=False)
+    stato=Column(String(24),nullable=False)
+    motivazione=Column(Text,nullable=False)
+    fonte=Column(String(24),nullable=False)
+    riferimento=Column(Text,nullable=False)
+    lavorazione=Column(Text,nullable=False)
+    operai_json=Column(Text,nullable=False)
+    meteo_json=Column(Text,nullable=False)
+    updated=Column(String(40),nullable=False)
+    __table_args__=(UniqueConstraint("cantiere_id","giorno"),)
+
+class Audit(Base):
+    __tablename__="cigo_audit"
+    id=Column(Integer,primary_key=True)
+    admin_id=Column(Integer,ForeignKey("users.id"),nullable=False)
+    cantiere_id=Column(Integer,ForeignKey("cantieri.id"),nullable=False)
+    giorno=Column(Date,nullable=True)
+    azione=Column(String(30),nullable=False)
+    payload=Column(Text,nullable=False)
+    created=Column(String(40),nullable=False)
+
+class Evidence(Base):
+    __tablename__="cigo_documenti"
+    id=Column(Integer,primary_key=True)
+    cantiere_id=Column(Integer,ForeignKey("cantieri.id"),nullable=False)
+    giorno=Column(Date,nullable=False)
+    filename=Column(String(200),nullable=False)
+    content=Column(LargeBinary,nullable=False)
+    digest=Column(String(64),nullable=False)
+    admin_id=Column(Integer,ForeignKey("users.id"),nullable=False)
+    created=Column(String(40),nullable=False)
+    __table_args__=(UniqueConstraint("cantiere_id","giorno","digest"),)
+
+def now(): return datetime.now(UTC).isoformat()
+def today(): return datetime.now(ROME).date()
+def site_or_404(db,cid):
+    s=db.get(Cantiere,cid)
+    if not s: raise HTTPException(404,"Cantiere non trovato")
+    return s
+def config_dict(db,s):
+    c=db.get(Config,s.id)
+    if c: return {k:getattr(c,k) for k in ("enabled","categoria","inizio","fine","soglia_mm","fonte_regionale")}
+    # No automatic classification of unconfigured restoration activities.
+    return dict(enabled=False,categoria="restauro",inizio=s.ora_inizio_attivita or "07:00",fine=s.ora_fine_attivita or "18:00",soglia_mm=None,fonte_regionale="altro")
+
+def observed(db,s,day):
+    hours=day_hours(day)
+    return db.query(Observation).filter(Observation.cantiere_id==s.id,Observation.end_utc>=hours[0],Observation.end_utc<=hours[-1],Observation.lat==s.latitudine,Observation.lon==s.longitudine).order_by(Observation.end_utc).all()
+
+def daily(db,s,day,cfg=None):
+    cfg=cfg or config_dict(db,s)
+    obs=observed(db,s,day)
+    prev=[o.mm for i in (1,2) for o in observed(db,s,day-timedelta(days=i))]
+    return assess(day,obs,cfg,prev)
+
+def review_dict(r):
+    if not r: return None
+    return dict(stato=r.stato,motivazione=r.motivazione,fonte=r.fonte,riferimento=r.riferimento,lavorazione=r.lavorazione,operai=json.loads(r.operai_json),meteo_snapshot=json.loads(r.meteo_json),updated=r.updated)
+
+def audit(db,admin,cid,day,action,payload):
+    db.add(Audit(admin_id=admin.id,cantiere_id=cid,giorno=day,azione=action,payload=json.dumps(payload,ensure_ascii=False,default=str),created=now()))
+
+class Settings(BaseModel):
+    enabled:bool
+    categoria:Literal["costruzione","scavi","finiture","restauro","protetto"]
+    inizio:str=Field(pattern=r"^(?:[01][0-9]|2[0-3]):00$")
+    fine:str=Field(pattern=r"^(?:[01][0-9]|2[0-3]):00$")
+    soglia_mm:float|None=Field(default=None,ge=0.1,le=500,allow_inf_nan=False)
+    fonte_regionale: Literal["campania","lazio","emilia-romagna","ance-campania","altro"]="altro"
+    @model_validator(mode="after")
+    def check(self):
+        if self.fine<=self.inizio: raise ValueError("Fascia oraria non valida")
+        if self.categoria in ("restauro","protetto"): self.soglia_mm=None
+        elif self.soglia_mm is None: self.soglia_mm=THRESHOLDS[self.categoria]
+        return self
+
+@router.get("/cantieri")
+def sites(db:Session=Depends(get_db)):
+    return [{"id":s.id,"nome":s.nome,"attivo":s.attivo,"lat":s.latitudine,"lon":s.longitudine,**config_dict(db,s)} for s in db.query(Cantiere).order_by(Cantiere.nome).all()]
+
+@router.put("/cantieri/{cid}")
+def save_config(cid:int,data:Settings,db:Session=Depends(get_db),admin:User=Depends(require_admin)):
+    s=site_or_404(db,cid); before=config_dict(db,s); c=db.get(Config,cid) or Config(cantiere_id=cid)
+    for k,v in data.model_dump().items(): setattr(c,k,v)
+    db.add(c);audit(db,admin,cid,None,"config",{"prima":before,"dopo":data.model_dump()});db.commit()
+    return {"ok":True}
+
+def month_days(mese):
+    try:
+        d=date.fromisoformat(mese+"-01")
+        return [d+timedelta(days=i) for i in range(monthrange(d.year,d.month)[1])]
+    except ValueError: raise HTTPException(400,"Mese non valido (AAAA-MM)")
+
+@router.get("/calendario")
+def calendar(mese:str,db:Session=Depends(get_db)):
+    days=month_days(mese)
+    results=[]
+    for s in db.query(Cantiere).order_by(Cantiere.nome).all():
+        cfg=config_dict(db,s)
+        rows=db.query(Review).filter(Review.cantiere_id==s.id,Review.giorno>=days[0],Review.giorno<=days[-1]).all()
+        reviews={r.giorno:r for r in rows}
+        if not s.attivo and not rows: continue
+        all_obs=db.query(Observation).filter(Observation.cantiere_id==s.id,Observation.end_utc>=day_hours(days[0]-timedelta(days=2))[0],Observation.end_utc<=day_hours(days[-1])[-1],Observation.lat==s.latitudine,Observation.lon==s.longitudine).all()
+        grouped={}
+        for o in all_obs: grouped.setdefault(local_interval(o.end_utc)[0].date(),[]).append(o)
+        out=[]
+        for d in days:
+            prev=[o.mm for i in (1,2) for o in grouped.get(d-timedelta(days=i),[])]
+            cell=assess(d,grouped.get(d,[]),cfg,prev)
+            r=reviews.get(d)
+            if d>today(): cell["stato_meteo"]="futuro"
+            elif not cfg["enabled"]: cell["stato_meteo"]="disattivo"
+            out.append({"giorno":d.isoformat(),**cell,"stato_pratica":r.stato if r else None,"minuti_cigo":sum(w["minuti"] for w in json.loads(r.operai_json)) if r and r.stato in ("confermata","presentata","autorizzata") else 0})
+        results.append({"id":s.id,"nome":s.nome,"enabled":cfg["enabled"],"giorni":out})
+    return results
+
+def sync_hour(db,end):
+    # Skip already successfully archived coordinates; retry NoData.
+    if db.bind.dialect.name=="postgresql":
+        from sqlalchemy import text
+        db.execute(text("SELECT pg_advisory_xact_lock(:k)"),{"k":end})
+    sites=[s for s in db.query(Cantiere).join(Config,Config.cantiere_id==Cantiere.id).filter(Config.enabled==True,Cantiere.attivo==True).all()]
+    existing={o.cantiere_id:o for o in db.query(Observation).filter(Observation.end_utc==end).all()}
+    pending=[s for s in sites if not (s.id in existing and existing[s.id].mm is not None and existing[s.id].lat==s.latitudine and existing[s.id].lon==s.longitudine)]
+    if not pending: return {"salvati":0,"già_archiviati":len(sites),"mancanti":0}
+    values,key,digest=sample_radar(end,pending)
+    for s in pending:
+        o=existing.get(s.id) or Observation(cantiere_id=s.id,end_utc=end)
+        o.mm=values[s.id];o.lat=s.latitudine;o.lon=s.longitudine;o.raster=key;o.sha256=digest;o.acquired=now();db.add(o)
+    db.commit()
+    return {"salvati":sum(x is not None for x in values.values()),"mancanti":sum(x is None for x in values.values()),"già_archiviati":len(sites)-len(pending)}
+
+@router.get("/ore-da-sincronizzare")
+def hours(giorno:date,db:Session=Depends(get_db)):
+    if giorno>today() or giorno<today()-timedelta(days=13): raise HTTPException(400,"Radar-DPC: intervallo recente (massimo 14 giorni)")
+    try: latest=last_hour()
+    except Exception: raise HTTPException(502,"Radar-DPC temporaneamente non disponibile")
+    return [h for h in day_hours(giorno) if h<=latest]
+
+class SyncInput(BaseModel):
+    end_utc:int
+
+@router.post("/sincronizza")
+def sync(data:SyncInput,db:Session=Depends(get_db)):
+    end=data.end_utc
+    if end%3600 or not int(datetime.now(UTC).timestamp())-14*86400<=end<=int(datetime.now(UTC).timestamp()): raise HTTPException(400,"Ora non disponibile")
+    try: return sync_hour(db,end)
+    except Exception:
+        db.rollback();log.exception("Acquisizione Radar-DPC fallita")
+        raise HTTPException(502,"Acquisizione Radar-DPC non riuscita; riprovare. Nessun dato inventato.")
+
+def employees(db,s,day):
+    assigned={x.operaio_id for x in db.query(Assegnazione).filter(Assegnazione.cantiere_id==s.id,Assegnazione.data_inizio<=day,(Assegnazione.data_fine==None)|(Assegnazione.data_fine>=day)).all()}
+    local=db.query(PresenzaGiornaliera).filter(PresenzaGiornaliera.cantiere_id==s.id,PresenzaGiornaliera.data==day).all()
+    ids=assigned|{p.operaio_id for p in local}
+    if not ids: return []
+    all_p=db.query(PresenzaGiornaliera).filter(PresenzaGiornaliera.operaio_id.in_(ids),PresenzaGiornaliera.data==day).all()
+    other={}
+    for r in db.query(Review).filter(Review.giorno==day,Review.cantiere_id!=s.id,Review.stato.in_(["confermata","presentata","autorizzata"])).all():
+        for w in json.loads(r.operai_json): other[w["id"]]=other.get(w["id"],0)+w["minuti"]
+    return [{"id":u.id,"nome":u.cognome+" "+u.nome,"ore_cantiere":sum(ore_nette(p) for p in local if p.operaio_id==u.id),"ore_giornata":sum(ore_nette(p) for p in all_p if p.operaio_id==u.id),"presenza_incompleta":any(not(p.valida and p.ingresso and p.uscita) for p in all_p if p.operaio_id==u.id),"minuti_altre_cigo":other.get(u.id,0)} for u in db.query(User).filter(User.id.in_(ids),User.ruolo=="operaio").order_by(User.cognome,User.nome).all()]
+
+@router.get("/giornata/{cid}/{giorno}")
+def detail(cid:int,giorno:date,db:Session=Depends(get_db)):
+    s=site_or_404(db,cid);cfg=config_dict(db,s);obs=observed(db,s,giorno)
+    r=db.query(Review).filter_by(cantiere_id=cid,giorno=giorno).first()
+    endmonth=giorno.replace(day=1)+timedelta(days=32); endmonth=endmonth.replace(day=1)
+    deadline=endmonth.replace(day=monthrange(endmonth.year,endmonth.month)[1])
+    by={o.end_utc:o for o in obs}
+    return {"config":cfg,"meteo":daily(db,s,giorno,cfg),"fonte_radar":SOURCE,"url_radar":ORIGIN,"fonti_regionali":REGIONAL,"scadenza_indicativa":deadline.isoformat(),"ore":[{"end_utc":h,"inizio":local_interval(h)[0].isoformat(),"fine":local_interval(h)[1].isoformat(),"mm":by[h].mm if h in by else None,"raster":by[h].raster if h in by else None,"sha256":by[h].sha256 if h in by else None} for h in day_hours(giorno)],"operai":employees(db,s,giorno),"pratica":review_dict(r),"documenti":[{"id":e.id,"nome":e.filename,"sha256":e.digest,"caricato":e.created} for e in db.query(Evidence.id,Evidence.filename,Evidence.digest,Evidence.created).filter(Evidence.cantiere_id==cid,Evidence.giorno==giorno).all()]}
+
+class Worker(BaseModel):
+    id:int
+    minuti:int=Field(ge=0,le=1440)
+    previsti:int=Field(ge=0,le=1440)
+
+class ReviewInput(BaseModel):
+    stato:Literal["da_verificare","esclusa","confermata","presentata","autorizzata","respinta"]
+    motivazione:str=Field(default="",max_length=4000)
+    lavorazione:str=Field(default="",max_length=500)
+    fonte:Literal["campania","lazio","emilia-romagna","ance-campania","altro"]="altro"
+    riferimento:str=Field(default="",max_length=1000)
+    operai:list[Worker]=Field(default_factory=list,max_length=500)
+    updated:str|None=None
+
+@router.put("/giornata/{cid}/{giorno}")
+def save_review(cid:int,giorno:date,data:ReviewInput,db:Session=Depends(get_db),admin:User=Depends(require_admin)):
+    if giorno>today(): raise HTTPException(400,"Giorno futuro")
+    s=site_or_404(db,cid)
+    # Serialize review writes: daily ceiling must consider simultaneous edits for other sites.
+    if db.bind.dialect.name=="postgresql":
+        from sqlalchemy import text
+        db.execute(text("SELECT pg_advisory_xact_lock(:k)"),{"k":giorno.toordinal()+1500000000})
+    r=db.query(Review).filter_by(cantiere_id=cid,giorno=giorno).first()
+    if (r.updated if r else None)!=data.updated: raise HTTPException(409,"Giornata modificata: ricaricare")
+    previous=review_dict(r)
+    allowed={w["id"]:w for w in employees(db,s,giorno)}
+    if len(set(w.id for w in data.operai))!=len(data.operai): raise HTTPException(400,"Operai duplicati")
+    active=data.stato in ("confermata","presentata","autorizzata")
+    if active and (not data.motivazione.strip() or not data.lavorazione.strip() or not data.riferimento.strip() or not any(w.minuti for w in data.operai)):
+        raise HTTPException(400,"Indicare sospensione effettiva, lavorazione, riferimento meteo e ore confermate")
+    for w in data.operai:
+        if w.id not in allowed: raise HTTPException(400,"Operaio non assegnato o presente in cantiere")
+        a=allowed[w.id]
+        if w.minuti>w.previsti: raise HTTPException(400,"Ore CIGO oltre il turno previsto")
+        if active and w.minuti and (a["presenza_incompleta"] or w.minuti+a["minuti_altre_cigo"]+a["ore_giornata"]*60>w.previsti+1e-6):
+            raise HTTPException(400,"Ore incompatibili con presenze o CIGO di altri cantieri: "+a["nome"])
+    if r is None: r=Review(cantiere_id=cid,giorno=giorno)
+    for k in ("stato","motivazione","lavorazione","fonte","riferimento"):setattr(r,k,getattr(data,k))
+    r.operai_json=json.dumps([w.model_dump() for w in data.operai])
+    r.meteo_json=json.dumps({"fonte":SOURCE,"config":config_dict(db,s),"riepilogo":daily(db,s,giorno),"raster":[{"end":o.end_utc,"mm":o.mm,"key":o.raster,"sha256":o.sha256} for o in observed(db,s,giorno)]})
+    r.updated=now();db.add(r);audit(db,admin,cid,giorno,"pratica",{"prima":previous,"dopo":review_dict(r)});db.commit()
+    return review_dict(r)
+
+def safe_excel(s):
+    return "'"+s if isinstance(s,str) and s.lstrip().startswith(("=","+","-","@")) else s
+
+@router.get("/export")
+def export(mese:str,db:Session=Depends(get_db)):
+    days=month_days(mese);wb=Workbook();ws=wb.active;ws.title="Pratiche CIGO"
+    ws.append(["Data","Cantiere","Operaio","Stato","Ore previste","Ore lavorate oggi (attuali)","Ore CIGO registrate","Lavorazione","Motivazione","Fonte / riferimento","Scadenza da verificare"])
+    total=wb.create_sheet("Totali per operaio");total.append(["Operaio","Ore confermate","Ore presentate","Ore autorizzate","Totale attivo"])
+    rel=wb.create_sheet("Schede relazione");rel.append(["Data","Cantiere","Stato","Lavorazione","Motivazione / orari","Fonte","Riferimento","Meteo al salvataggio (mm fascia)","Ore rilevate","Ore attese","Nota"])
+    docs=wb.create_sheet("Documenti");docs.append(["Giorno","Cantiere","File","SHA256","Archiviato UTC"])
+    totals={}
+    met=wb.create_sheet("Meteo archiviato");met.append(["Cantiere","Ora fine UTC","Ora fine Italia","mm (1h)","Lat","Lon","Raster","SHA256","Acquisito UTC","Fonte"])
+    for r in db.query(Review).filter(Review.giorno>=days[0],Review.giorno<=days[-1]).order_by(Review.giorno).all():
+        s=site_or_404(db,r.cantiere_id); workers={w["id"]:w for w in employees(db,s,r.giorno)}
+        snap=json.loads(r.meteo_json).get("riepilogo",{})
+        rel.append([r.giorno,safe_excel(s.nome),r.stato,safe_excel(r.lavorazione),safe_excel(r.motivazione),REGIONAL[r.fonte][0],safe_excel(r.riferimento),snap.get("mm_turno"),snap.get("ore_disponibili"),snap.get("ore_attese"),"Bozza di lavoro: relazione e requisiti da verificare"])
+        for w in json.loads(r.operai_json) or [{"id":None,"previsti":0,"minuti":0}]:
+            u=db.get(User,w["id"]) if w["id"] else None
+            a=workers.get(w["id"],{})
+            if u and r.stato in ("confermata","presentata","autorizzata"):
+                t=totals.setdefault(u.id,[u.cognome+" "+u.nome,0,0,0])
+                t[["confermata","presentata","autorizzata"].index(r.stato)+1]+=w["minuti"]
+            end=(r.giorno.replace(day=1)+timedelta(days=32)).replace(day=1)
+            deadline=end.replace(day=monthrange(end.year,end.month)[1])
+            ws.append([r.giorno,safe_excel(s.nome),safe_excel(u.cognome+" "+u.nome) if u else "",r.stato,w["previsti"]/1440,a.get("ore_giornata",0)/24,w["minuti"]/1440,safe_excel(r.lavorazione),safe_excel(r.motivazione),safe_excel(REGIONAL[r.fonte][0]+" / "+r.riferimento),deadline])
+            for i in (5,6,7): ws.cell(ws.max_row,i).number_format="[h]:mm"
+    for v in sorted(totals.values(),key=lambda x:x[0]):
+        total.append([safe_excel(v[0]),*[n/1440 for n in v[1:]],sum(v[1:])/1440])
+        for i in range(2,6): total.cell(total.max_row,i).number_format="[h]:mm"
+    for e in db.query(Evidence.giorno,Evidence.filename,Evidence.digest,Evidence.created,Cantiere.nome).join(Cantiere,Cantiere.id==Evidence.cantiere_id).filter(Evidence.giorno>=days[0],Evidence.giorno<=days[-1]).all():
+        docs.append([e.giorno,safe_excel(e.nome),safe_excel(e.filename),e.digest,e.created])
+    for o,s in db.query(Observation,Cantiere).join(Cantiere,Cantiere.id==Observation.cantiere_id).filter(Observation.end_utc>=day_hours(days[0])[0],Observation.end_utc<=day_hours(days[-1])[-1]).order_by(Observation.end_utc).all():
+        met.append([safe_excel(s.nome),datetime.fromtimestamp(o.end_utc,UTC).isoformat(),local_interval(o.end_utc)[1].isoformat(),o.mm,o.lat,o.lon,o.raster,o.sha256,o.acquired,SOURCE])
+    for sh in wb:
+        sh.freeze_panes="A2";sh.auto_filter.ref=sh.dimensions
+        for col in sh.columns: sh.column_dimensions[col[0].column_letter].width=min(65,max(15,len(str(col[0].value))+2))
+    buf=BytesIO();wb.save(buf)
+    return Response(buf.getvalue(),media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",headers={"Content-Disposition":f'attachment; filename="CIGO-{mese}.xlsx"'})
+
+@router.post("/documenti/{cid}/{giorno}")
+def upload_evidence(cid:int,giorno:date,file:UploadFile=File(...),db:Session=Depends(get_db),admin:User=Depends(require_admin)):
+    site_or_404(db,cid)
+    if giorno>today(): raise HTTPException(400,"Giorno futuro")
+    name=(file.filename or "").replace("\\","/").split("/")[-1][:200]
+    if not name.lower().endswith((".pdf",".p7m",".csv")) or any(ord(c)<32 for c in name):
+        raise HTTPException(400,"Caricare un PDF, P7M o CSV ufficiale")
+    content=file.file.read(5_000_001)
+    if not content or len(content)>5_000_000: raise HTTPException(400,"Documento vuoto o oltre 5 MB")
+    if name.lower().endswith(".pdf") and not content.startswith(b"%PDF-"): raise HTTPException(400,"PDF non valido")
+    digest=sha256(content).hexdigest()
+    old=db.query(Evidence).filter_by(cantiere_id=cid,giorno=giorno,digest=digest).first()
+    if old: return {"id":old.id,"duplicato":True}
+    if db.query(Evidence.id).filter_by(cantiere_id=cid,giorno=giorno).count()>=10: raise HTTPException(400,"Massimo 10 documenti per giornata")
+    e=Evidence(cantiere_id=cid,giorno=giorno,filename=name,content=content,digest=digest,admin_id=admin.id,created=now())
+    db.add(e);audit(db,admin,cid,giorno,"documento",{"nome":name,"sha256":digest});db.commit()
+    return {"id":e.id,"sha256":digest}
+
+@router.get("/documenti/{doc_id}")
+def download_evidence(doc_id:int,db:Session=Depends(get_db)):
+    e=db.get(Evidence,doc_id)
+    if not e: raise HTTPException(404,"Documento non trovato")
+    from urllib.parse import quote
+    return Response(e.content,media_type="application/octet-stream",headers={"Content-Disposition":"attachment; filename*=UTF-8''"+quote(e.filename,safe=""),"X-Content-Type-Options":"nosniff"})
+
+# Optional machine-only endpoint, isolated from all employee and admin records.
+# It returns only counts, never names, payroll data or coordinates.
+scheduler=APIRouter(tags=["CIGO – acquisizione automatica"])
+@scheduler.post("/internal/cigo/sincronizza")
+def scheduler_sync(data:SyncInput,x_cigo_token:str=Header(default=""),db:Session=Depends(get_db)):
+    token=os.getenv("CIGO_SYNC_TOKEN","")
+    if len(token)<40 or not secrets.compare_digest(x_cigo_token,token):
+        raise HTTPException(403,"Acquisizione automatica non autorizzata")
+    return sync(data,db)

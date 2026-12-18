@@ -4,6 +4,7 @@ import { MapContainer, TileLayer, Marker, Circle, Popup, useMapEvents, useMap, P
 import 'leaflet/dist/leaflet.css';
 import './style.css';
 import MieOre from './MieOre.jsx';
+import AdminCigo from './AdminCigo.jsx';
 import { hhmm, sommaOre } from './durate.mjs';
 import L from 'leaflet';
 delete L.Icon.Default.prototype._getIconUrl;
@@ -22,6 +23,7 @@ const menu = [
   ['operai', '👷', 'Operai'],
   ['flotta', '🚗', 'Autovetture'],
   ['report', '📊', 'Report paghe'],
+  ['cigo', '🌧️', 'CIGO meteo'],
 ];
 
 function authHeaders() {
@@ -1638,6 +1640,7 @@ function Admin({ user, setSession }) {
         {tab === 'operai' && <AdminOperai />}
         {tab === 'flotta' && <AdminFlotta />}
         {tab === 'report' && <AdminReport />}
+        {tab === 'cigo' && <AdminCigo api={api} apiBase={API} authHeaders={authHeaders} />}
       </main>
     </div>
   );
@@ -1662,4 +1665,5 @@ createRoot(document.getElementById('root')).render(<App />);
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
 }
+
 
