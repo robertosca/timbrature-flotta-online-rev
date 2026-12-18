@@ -1,0 +1,40 @@
+name: Archivio CIGO Radar-DPC
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: cigo-meteo
+  cancel-in-progress: false
+jobs:
+  acquisizione:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      CIGO_SYNC_TOKEN: ${{ secrets.CIGO_SYNC_TOKEN }}
+    steps:
+      - name: Archivia le ultime 4 ore concluse
+        run: |
+          if [ -z "$CIGO_SYNC_TOKEN" ]; then
+            echo "Archivio non configurato: impostare CIGO_SYNC_TOKEN su Render e GitHub."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json, os, time, urllib.request
+          now = int(time.time())//3600*3600
+          failed=0
+          for h in range(3,-1,-1):
+              req=urllib.request.Request(
+                  'https://timbrature-flotta-online-rev.onrender.com/internal/cigo/sincronizza',
+                  data=json.dumps({'end_utc':now-h*3600}).encode(),
+                  headers={'Content-Type':'application/json','X-Cigo-Token':os.environ['CIGO_SYNC_TOKEN']})
+              try:
+                  with urllib.request.urlopen(req,timeout=100) as r:
+                      print('Ora UTC',now-h*3600, json.load(r))
+              except Exception as e:
+                  print('Ora UTC',now-h*3600,'non acquisita',type(e).__name__)
+                  failed+=1
+          if failed: raise SystemExit(1)
+          PY
+
