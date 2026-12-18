@@ -332,8 +332,19 @@ def download_evidence(doc_id:int,db:Session=Depends(get_db)):
 # It returns only counts, never names, payroll data or coordinates.
 scheduler=APIRouter(tags=["CIGO – acquisizione automatica"])
 @scheduler.post("/internal/cigo/sincronizza")
-def scheduler_sync(data:SyncInput,x_cigo_token:str=Header(default=""),db:Session=Depends(get_db)):
-    token=os.getenv("CIGO_SYNC_TOKEN","")
-    if len(token)<40 or not secrets.compare_digest(x_cigo_token,token):
-        raise HTTPException(403,"Acquisizione automatica non autorizzata")
-    return sync(data,db)
+def scheduler_sync(data: SyncInput, x_cigo_token: str = Header(default="", alias="X-Cigo-Token"), db: Session = Depends(get_db)):
+    token = os.getenv("CIGO_SYNC_TOKEN", "").strip()
+    supplied = x_cigo_token.strip()
+
+    if len(token) < 40:
+        log.warning("CIGO_SYNC: chiave Render assente o troppo corta")
+    elif not supplied:
+        log.warning("CIGO_SYNC: header X-Cigo-Token assente")
+    elif len(supplied) < 40:
+        log.warning("CIGO_SYNC: chiave GitHub troppo corta")
+    elif not secrets.compare_digest(supplied.encode("utf-8"), token.encode("utf-8")):
+        log.warning("CIGO_SYNC: chiavi Render e GitHub non coincidenti")
+    else:
+        return sync(data, db)
+
+    raise HTTPException(403, "Acquisizione automatica non autorizzata")
