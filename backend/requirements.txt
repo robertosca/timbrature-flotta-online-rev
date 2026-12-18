@@ -12,3 +12,6 @@ qrcode[pil]==8.0
 psycopg2-binary==2.9.10
 
 tzdata
+
+
+rasterio==1.4.3
