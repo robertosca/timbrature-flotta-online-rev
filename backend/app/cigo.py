@@ -93,7 +93,15 @@ def config_dict(db,s):
     c=db.get(Config,s.id)
     if c: return {k:getattr(c,k) for k in ("enabled","categoria","inizio","fine","soglia_mm","fonte_regionale")}
     # No automatic classification of unconfigured restoration activities.
-    return dict(enabled=False,categoria="restauro",inizio=s.ora_inizio_attivita or "07:00",fine=s.ora_fine_attivita or "18:00",soglia_mm=None,fonte_regionale="altro")
+    # Default weather window only: no automatic CIGO qualification.
+    start=s.ora_inizio_attivita or "07:00"
+    finish=s.ora_fine_attivita or "18:00"
+    try:
+        from datetime import time
+        if time.fromisoformat(start)>=time.fromisoformat(finish): raise ValueError()
+    except (ValueError,TypeError):
+        start,finish="07:00","18:00"
+    return dict(enabled=False,categoria="restauro",inizio=start,fine=finish,soglia_mm=None,fonte_regionale="altro")
 
 def observed(db,s,day):
     hours=day_hours(day)
@@ -103,7 +111,53 @@ def daily(db,s,day,cfg=None):
     cfg=cfg or config_dict(db,s)
     obs=observed(db,s,day)
     prev=[o.mm for i in (1,2) for o in observed(db,s,day-timedelta(days=i))]
-    return assess(day,obs,cfg,prev)
+    return calendar_assess(day,obs,cfg,prev,s.attivo)
+
+def valid_coordinates(site):
+    return (site.latitudine is not None and site.longitudine is not None
+            and math.isfinite(site.latitudine) and math.isfinite(site.longitudine)
+            and -90 <= site.latitudine <= 90 and -180 <= site.longitudine <= 180)
+
+def active_weather_sites(db):
+    return [s for s in db.query(Cantiere).filter(Cantiere.attivo==True).all() if valid_coordinates(s)]
+
+def archive_hours(current=None):
+    """14 local dates, intersected with provider's rolling 14*24h and concluded UTC hours."""
+    current=current or datetime.now(UTC)
+    first=current.astimezone(ROME).date()-timedelta(days=13)
+    floor=int(current.timestamp())-14*86400
+    last=int(current.timestamp())//3600*3600
+    return [h for i in range(14) for h in day_hours(first+timedelta(days=i)) if floor<=h<=last]
+
+def calendar_assess(day,obs,cfg,prev,active):
+    result=assess(day,obs,cfg,prev)
+    if day>today():
+        result.update(stato_meteo="futuro",archivio="futuro")
+        return result
+    h=day_hours(day)
+    completed=sum(x<=int(datetime.now(UTC).timestamp()) for x in h)
+    observed=result["ore_giorno_disponibili"]
+    if observed==len(h): coverage="completo"
+    elif day<today()-timedelta(days=13): coverage="storico"
+    elif day==today() and observed==completed: coverage="in_attesa"
+    elif observed: coverage="parziale"
+    else: coverage="assente"
+    result["archivio"]=coverage
+    if not active and not cfg["enabled"]:
+        result["stato_meteo"]="disattivo"
+    elif not cfg["enabled"]:
+        # All active sites have weather irrespective of CIGO configuration.
+        # Do not infer eligibility for sites where it was not enabled.
+        if result["mm_turno"] is not None and result["mm_turno"]>0:
+            result["stato_meteo"]="meteo_pioggia"
+        elif result["ore_disponibili"]<result["ore_attese"]:
+            result["stato_meteo"]="incompleto"
+        else:
+            result["stato_meteo"]="asciutto"
+    if result["stato_meteo"]=="incompleto":
+        if coverage=="storico": result["stato_meteo"]="storico"
+        elif coverage=="in_attesa": result["stato_meteo"]="in_attesa"
+    return result
 
 def review_dict(r):
     if not r: return None
@@ -158,10 +212,8 @@ def calendar(mese:str,db:Session=Depends(get_db)):
         out=[]
         for d in days:
             prev=[o.mm for i in (1,2) for o in grouped.get(d-timedelta(days=i),[])]
-            cell=assess(d,grouped.get(d,[]),cfg,prev)
+            cell=calendar_assess(d,grouped.get(d,[]),cfg,prev,s.attivo)
             r=reviews.get(d)
-            if d>today(): cell["stato_meteo"]="futuro"
-            elif not cfg["enabled"]: cell["stato_meteo"]="disattivo"
             out.append({"giorno":d.isoformat(),**cell,"stato_pratica":r.stato if r else None,"minuti_cigo":sum(w["minuti"] for w in json.loads(r.operai_json)) if r and r.stato in ("confermata","presentata","autorizzata") else 0})
         results.append({"id":s.id,"nome":s.nome,"enabled":cfg["enabled"],"giorni":out})
     return results
@@ -171,7 +223,7 @@ def sync_hour(db,end):
     if db.bind.dialect.name=="postgresql":
         from sqlalchemy import text
         db.execute(text("SELECT pg_advisory_xact_lock(:k)"),{"k":end})
-    sites=[s for s in db.query(Cantiere).join(Config,Config.cantiere_id==Cantiere.id).filter(Config.enabled==True,Cantiere.attivo==True).all()]
+    sites=active_weather_sites(db)
     existing={o.cantiere_id:o for o in db.query(Observation).filter(Observation.end_utc==end).all()}
     pending=[s for s in sites if not (s.id in existing and existing[s.id].mm is not None and existing[s.id].lat==s.latitudine and existing[s.id].lon==s.longitudine)]
     if not pending: return {"salvati":0,"già_archiviati":len(sites),"mancanti":0}
@@ -182,12 +234,59 @@ def sync_hour(db,end):
     db.commit()
     return {"salvati":sum(x is not None for x in values.values()),"mancanti":sum(x is None for x in values.values()),"già_archiviati":len(sites)-len(pending)}
 
+def archive_plan(db, *, source_latest=None):
+    """Read-only plan, one query, no download for complete hours.
+    Returns only counts/hour timestamps, never site names or coordinates.
+    """
+    now_utc=datetime.now(UTC)
+    available=archive_hours(now_utc)
+    sites=active_weather_sites(db)
+    total_active=db.query(Cantiere).filter(Cantiere.attivo==True).count()
+    by_id={s.id:(s.latitudine,s.longitudine) for s in sites}
+    if not available or not sites:
+        return {"ore":[], "ore_mancanti":0, "valori_attesi":0, "valori_validi":0,
+                "cantieri_attivi":total_active,"cantieri_geolocalizzati":len(sites),
+                "ultimo_dato":None,"ultima_ora_fonte":source_latest}
+    if source_latest is not None:
+        available=[h for h in available if h<=source_latest]
+    valid={h:0 for h in available}
+    last=None
+    if available:
+        rows=db.query(Observation).filter(Observation.cantiere_id.in_(list(by_id)),
+            Observation.end_utc>=available[0],Observation.end_utc<=available[-1],
+            Observation.mm.isnot(None)).all()
+        for o in rows:
+            if o.end_utc in valid and by_id[o.cantiere_id]==(o.lat,o.lon):
+                valid[o.end_utc]+=1
+                if o.acquired and (last is None or o.acquired>last): last=o.acquired
+    holes=[h for h in available if valid[h]<len(sites)]
+    return {"ore":holes,"ore_mancanti":len(holes),"valori_attesi":len(available)*len(sites),
+            "valori_validi":sum(valid.values()),"cantieri_attivi":total_active,
+            "cantieri_geolocalizzati":len(sites),"ultimo_dato":last,"ultima_ora_fonte":source_latest}
+
+def provider_plan(db):
+    try: latest=last_hour()
+    except Exception: raise HTTPException(502,"Radar-DPC temporaneamente non disponibile")
+    return archive_plan(db,source_latest=latest)
+
+@router.get("/archivio/stato")
+def archive_status(db:Session=Depends(get_db)):
+    # Read database only. Expected hours include all concluded local hours;
+    # some recent hours may still be awaiting publication by DPC.
+    result=archive_plan(db)
+    result.pop("ore",None)
+    return result
+
+@router.get("/archivio/piano")
+def archive_admin_plan(db:Session=Depends(get_db)):
+    return provider_plan(db)
+
 @router.get("/ore-da-sincronizzare")
 def hours(giorno:date,db:Session=Depends(get_db)):
     if giorno>today() or giorno<today()-timedelta(days=13): raise HTTPException(400,"Radar-DPC: intervallo recente (massimo 14 giorni)")
     try: latest=last_hour()
     except Exception: raise HTTPException(502,"Radar-DPC temporaneamente non disponibile")
-    return [h for h in day_hours(giorno) if h<=latest]
+    return [h for h in day_hours(giorno) if h<=latest and h in set(archive_hours())]
 
 class SyncInput(BaseModel):
     end_utc:int
@@ -331,11 +430,9 @@ def download_evidence(doc_id:int,db:Session=Depends(get_db)):
 # Optional machine-only endpoint, isolated from all employee and admin records.
 # It returns only counts, never names, payroll data or coordinates.
 scheduler=APIRouter(tags=["CIGO – acquisizione automatica"])
-@scheduler.post("/internal/cigo/sincronizza")
-def scheduler_sync(data: SyncInput, x_cigo_token: str = Header(default="", alias="X-Cigo-Token"), db: Session = Depends(get_db)):
+def require_sync_token(x_cigo_token: str = Header(default="", alias="X-Cigo-Token")):
     token = os.getenv("CIGO_SYNC_TOKEN", "").strip()
     supplied = x_cigo_token.strip()
-
     if len(token) < 40:
         log.warning("CIGO_SYNC: chiave Render assente o troppo corta")
     elif not supplied:
@@ -345,6 +442,13 @@ def scheduler_sync(data: SyncInput, x_cigo_token: str = Header(default="", alias
     elif not secrets.compare_digest(supplied.encode("utf-8"), token.encode("utf-8")):
         log.warning("CIGO_SYNC: chiavi Render e GitHub non coincidenti")
     else:
-        return sync(data, db)
-
+        return
     raise HTTPException(403, "Acquisizione automatica non autorizzata")
+
+@scheduler.post("/internal/cigo/sincronizza",dependencies=[Depends(require_sync_token)])
+def scheduler_sync(data: SyncInput, db: Session = Depends(get_db)):
+    return sync(data, db)
+
+@scheduler.get("/internal/cigo/piano",dependencies=[Depends(require_sync_token)])
+def scheduler_plan(db:Session=Depends(get_db)):
+    return provider_plan(db)
