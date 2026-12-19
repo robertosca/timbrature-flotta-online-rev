@@ -10,31 +10,65 @@ concurrency:
 jobs:
   acquisizione:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
       CIGO_SYNC_TOKEN: ${{ secrets.CIGO_SYNC_TOKEN }}
     steps:
-      - name: Archivia le ultime 4 ore concluse
+      - name: Recupera ore mancanti negli ultimi 14 giorni
         run: |
-          if [ -z "$CIGO_SYNC_TOKEN" ]; then
-            echo "Archivio non configurato: impostare CIGO_SYNC_TOKEN su Render e GitHub."
-            exit 0
-          fi
           python3 - <<'PY'
-          import json, os, time, urllib.request
-          now = int(time.time())//3600*3600
-          failed=0
-          for h in range(3,-1,-1):
-              req=urllib.request.Request(
-                  'https://timbrature-flotta-online-rev.onrender.com/internal/cigo/sincronizza',
-                  data=json.dumps({'end_utc':now-h*3600}).encode(),
-                  headers={'Content-Type':'application/json','X-Cigo-Token':os.environ['CIGO_SYNC_TOKEN']})
+          import json, os, time, urllib.request, urllib.error
+          token = os.environ.get('CIGO_SYNC_TOKEN', '').strip()
+          if len(token) < 40:
+              raise SystemExit('CIGO_SYNC_TOKEN non configurato o troppo corto')
+          base = 'https://timbrature-flotta-online-rev.onrender.com/internal/cigo/'
+          def call(path, body=None):
+              req = urllib.request.Request(
+                  base + path,
+                  data=json.dumps(body).encode() if body is not None else None,
+                  headers={'Content-Type':'application/json','X-Cigo-Token':token})
+              with urllib.request.urlopen(req,timeout=100) as r:
+                  return json.load(r)
+          def queue(holes, latest, rotation):
+              holes = sorted(set(holes))
+              recent = [h for h in holes if h >= latest-3*3600]
+              older = [h for h in holes if h not in recent]
+              urgent, rest = older[:8], older[8:]
+              if rest:
+                  # Avoid indefinite starvation if a raster remains unavailable.
+                  offset = (rotation * 28) % len(rest)
+                  rest = rest[offset:] + rest[:offset]
+              return (recent + urgent + rest)[:40]
+          def failure(e):
+              return 'HTTP '+str(e.code) if isinstance(e,urllib.error.HTTPError) else type(e).__name__
+          try:
+              p = call('piano')
+          except Exception as e:
+              print('Piano non acquisito:', failure(e))
+              raise SystemExit(1)
+          holes=p['ore']
+          latest=p['ultima_ora_fonte'] or int(time.time())//3600*3600
+          tasks=queue(holes,latest,int(time.time())//3600)
+          print('Piano:',p['cantieri_geolocalizzati'],'cantieri,',len(holes),'ore incomplete,',len(tasks),'ore in questo ciclo')
+          if p['cantieri_attivi'] != p['cantieri_geolocalizzati']:
+              print('Attenzione: cantieri con coordinate non valide:',p['cantieri_attivi']-p['cantieri_geolocalizzati'])
+          started=time.monotonic()
+          saved=missing=cached=failed=attempted=0
+          for h in tasks:
+              if time.monotonic()-started>600:
+                  print('Budget temporale esaurito; le ore residue saranno riprese al ciclo successivo.')
+                  break
+              attempted+=1
               try:
-                  with urllib.request.urlopen(req,timeout=100) as r:
-                      print('Ora UTC',now-h*3600, json.load(r))
+                  r=call('sincronizza',{'end_utc':h})
+                  print('Ora UTC',h,r)
+                  saved+=r['salvati']; missing+=r['mancanti']; cached+=r['già_archiviati']
               except Exception as e:
-                  print('Ora UTC',now-h*3600,'non acquisita',type(e).__name__)
+                  print('Ora UTC',h,'non acquisita',failure(e))
                   failed+=1
+                  if isinstance(e,urllib.error.HTTPError) and e.code in (401,403,404):
+                      break
+          print('Riepilogo: salvati',saved,'già archiviati',cached,'NoData',missing,'errori',failed,'ore non tentate',len(holes)-attempted)
           if failed: raise SystemExit(1)
           PY
 
