@@ -15,7 +15,7 @@ from sqlalchemy import Column, Integer, Float, String, Date, Text, BigInteger, B
 from sqlalchemy.orm import Session
 from openpyxl import Workbook
 from .database import Base, get_db
-from .models import Cantiere, User, Assegnazione, PresenzaGiornaliera
+from .models import Cantiere, User, Assegnazione, PresenzaGiornaliera, Timbratura
 from .security import require_admin
 from .durate import ore_nette
 from .cigo_meteo import ROME, UTC, SOURCE, DOC, ORIGIN, REGIONAL, THRESHOLDS, day_hours, local_interval, assess, last_hour, sample_radar
@@ -303,7 +303,18 @@ def sync(data:SyncInput,db:Session=Depends(get_db)):
 def employees(db,s,day):
     assigned={x.operaio_id for x in db.query(Assegnazione).filter(Assegnazione.cantiere_id==s.id,Assegnazione.data_inizio<=day,(Assegnazione.data_fine==None)|(Assegnazione.data_fine>=day)).all()}
     local=db.query(PresenzaGiornaliera).filter(PresenzaGiornaliera.cantiere_id==s.id,PresenzaGiornaliera.data==day).all()
-    ids=assigned|{p.operaio_id for p in local}
+    # La giornata delle timbrature è registrata in ora locale italiana.
+    start=datetime.combine(day,datetime.min.time())
+    end=start+timedelta(days=1)
+    punched={uid for (uid,) in db.query(Timbratura.operaio_id).filter(
+        Timbratura.cantiere_id==s.id,Timbratura.data_ora>=start,Timbratura.data_ora<end,
+        Timbratura.valida==True,Timbratura.tipo.in_(["ingresso","uscita"])
+    ).distinct().all()}
+    # Includere anche presenze storiche/rettificate, comprese quelle con un solo ingresso.
+    punched.update(p.operaio_id for p in local if p.ingresso or p.uscita)
+    saved=db.query(Review).filter_by(cantiere_id=s.id,giorno=day).first()
+    saved_ids={w["id"] for w in json.loads(saved.operai_json)} if saved else set()
+    ids=assigned|punched|saved_ids
     if not ids: return []
     all_p=db.query(PresenzaGiornaliera).filter(PresenzaGiornaliera.operaio_id.in_(ids),PresenzaGiornaliera.data==day).all()
     other={}; other_verified={}
@@ -312,7 +323,14 @@ def employees(db,s,day):
             other[w["id"]]=other.get(w["id"],0)+w["minuti"]
             if w["minuti"] and w.get("minuti_effettivi") is not None:
                 other_verified.setdefault(w["id"],set()).add(w["minuti_effettivi"])
-    return [{"id":u.id,"nome":u.cognome+" "+u.nome,"ore_cantiere":sum(ore_nette(p) for p in local if p.operaio_id==u.id),"ore_giornata":sum(ore_nette(p) for p in all_p if p.operaio_id==u.id),"presenza_incompleta":any(not(p.valida and p.ingresso and p.uscita) for p in all_p if p.operaio_id==u.id),"minuti_altre_cigo":other.get(u.id,0),"effettivi_verificati_altrove":sorted(other_verified.get(u.id,set()))} for u in db.query(User).filter(User.id.in_(ids),User.ruolo=="operaio").order_by(User.cognome,User.nome).all()]
+    return [{"id":u.id,"nome":u.cognome+" "+u.nome,"ha_timbrato":u.id in punched,"ore_cantiere":sum(ore_nette(p) for p in local if p.operaio_id==u.id),"ore_giornata":sum(ore_nette(p) for p in all_p if p.operaio_id==u.id),"presenza_incompleta":(u.id in punched and not any(p.operaio_id==u.id and (p.ingresso or p.uscita) for p in local)) or any(not(p.valida and p.ingresso and p.uscita) for p in all_p if p.operaio_id==u.id),"minuti_altre_cigo":other.get(u.id,0),"effettivi_verificati_altrove":sorted(other_verified.get(u.id,set()))} for u in db.query(User).filter(User.id.in_(ids),User.ruolo=="operaio").order_by(User.cognome,User.nome).all()]
+
+def split_employees(candidates, saved_workers):
+    # Preservare ogni riga già significativa, anche se priva di timbrature.
+    recorded={w["id"] for w in saved_workers if w.get("minuti") or w.get("minuti_effettivi") is not None or w.get("nota_effettivi") or w.get("previsti",480)!=480}
+    visible=[w for w in candidates if w["ha_timbrato"] or w["id"] in recorded]
+    available=[w for w in candidates if not w["ha_timbrato"] and w["id"] not in recorded]
+    return visible,available
 
 @router.get("/giornata/{cid}/{giorno}")
 def detail(cid:int,giorno:date,db:Session=Depends(get_db)):
@@ -322,7 +340,8 @@ def detail(cid:int,giorno:date,db:Session=Depends(get_db)):
     deadline=endmonth.replace(day=monthrange(endmonth.year,endmonth.month)[1])
     by={o.end_utc:o for o in obs}
     meteo=daily(db,s,giorno,cfg)
-    return {"config":cfg,"meteo":meteo,"riferimento_radar":radar_reference(s,giorno,meteo,cfg),"fonte_radar":SOURCE,"url_radar":ORIGIN,"fonti_regionali":REGIONAL,"scadenza_indicativa":deadline.isoformat(),"ore":[{"end_utc":h,"inizio":local_interval(h)[0].isoformat(),"fine":local_interval(h)[1].isoformat(),"mm":by[h].mm if h in by else None,"raster":by[h].raster if h in by else None,"sha256":by[h].sha256 if h in by else None} for h in day_hours(giorno)],"operai":employees(db,s,giorno),"pratica":review_dict(r),"documenti":[{"id":e.id,"nome":e.filename,"sha256":e.digest,"caricato":e.created} for e in db.query(Evidence.id,Evidence.filename,Evidence.digest,Evidence.created).filter(Evidence.cantiere_id==cid,Evidence.giorno==giorno).all()]}
+    visible,available=split_employees(employees(db,s,giorno), json.loads(r.operai_json) if r else [])
+    return {"config":cfg,"meteo":meteo,"riferimento_radar":radar_reference(s,giorno,meteo,cfg),"fonte_radar":SOURCE,"url_radar":ORIGIN,"fonti_regionali":REGIONAL,"scadenza_indicativa":deadline.isoformat(),"ore":[{"end_utc":h,"inizio":local_interval(h)[0].isoformat(),"fine":local_interval(h)[1].isoformat(),"mm":by[h].mm if h in by else None,"raster":by[h].raster if h in by else None,"sha256":by[h].sha256 if h in by else None} for h in day_hours(giorno)],"operai":visible,"operai_aggiungibili":available,"pratica":review_dict(r),"documenti":[{"id":e.id,"nome":e.filename,"sha256":e.digest,"caricato":e.created} for e in db.query(Evidence.id,Evidence.filename,Evidence.digest,Evidence.created).filter(Evidence.cantiere_id==cid,Evidence.giorno==giorno).all()]}
 
 def radar_reference(s,giorno,meteo,cfg):
     if meteo.get("mm_giorno") is None and meteo.get("mm_turno") is None:
@@ -492,3 +511,4 @@ def scheduler_sync(data: SyncInput, db: Session = Depends(get_db)):
 @scheduler.get("/internal/cigo/piano",dependencies=[Depends(require_sync_token)])
 def scheduler_plan(db:Session=Depends(get_db)):
     return provider_plan(db)
+

@@ -2,6 +2,10 @@ from fastapi import FastAPI, Depends, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy import func
+from pydantic import BaseModel, Field
+import re
 from datetime import datetime, date, timedelta
 from zoneinfo import ZoneInfo
 from calendar import monthrange
@@ -109,11 +113,52 @@ def crea_operaio(data: UserCreate, db: Session = Depends(get_db), admin: User = 
         raise HTTPException(status_code=400, detail="Email già registrata")
     user = User(nome=data.nome, cognome=data.cognome, email=data.email, codice_fiscale=data.codice_fiscale, password_hash=hash_password(data.password), ruolo=data.ruolo, attivo=True)
     db.add(user); db.commit(); db.refresh(user)
-    return user
+    return anagrafica_operatore(user)
 
 @app.get("/admin/operai")
 def lista_operai(db: Session = Depends(get_db), admin: User = Depends(require_admin)):
-    return db.query(User).filter(User.attivo == True).order_by(User.cognome).all()
+    return [anagrafica_operatore(u) for u in db.query(User).filter(User.attivo == True).order_by(User.cognome, User.nome).all()]
+
+
+def anagrafica_operatore(u):
+    # Non esporre hash delle password attraverso l'anagrafica.
+    return {k: getattr(u, k) for k in ("id", "nome", "cognome", "email", "codice_fiscale", "ruolo", "attivo")}
+
+
+class AnagraficaUpdate(BaseModel):
+    nome: str = Field(max_length=150)
+    cognome: str = Field(max_length=150)
+    email: str = Field(max_length=254)
+    codice_fiscale: str | None = Field(default=None, max_length=50)
+
+
+@app.put("/admin/operai/{operaio_id}")
+def modifica_anagrafica(operaio_id: int, data: AnagraficaUpdate, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
+    user = db.query(User).filter(User.id == operaio_id, User.ruolo == "operaio").with_for_update().first()
+    if not user:
+        raise HTTPException(404, "Operaio non trovato")
+    nome, cognome, email = data.nome.strip(), data.cognome.strip(), data.email.strip()
+    cf = (data.codice_fiscale or "").strip().upper() or None
+    if not nome or not cognome or not email:
+        raise HTTPException(400, "Nome, cognome ed email sono obbligatori")
+    # Consentire la correzione di altri campi anche in presenza di vecchi dati non conformi.
+    if email != user.email and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+        raise HTTPException(400, "Indirizzo email non valido")
+    if cf and cf != (user.codice_fiscale or "").strip().upper() and not re.fullmatch(r"(?:[A-Z0-9]{16}|[0-9]{11})", cf):
+        raise HTTPException(400, "Codice fiscale: inserire 16 caratteri alfanumerici o 11 cifre per il codice provvisorio")
+    if email != user.email and db.query(User.id).filter(User.id != user.id, func.lower(func.trim(User.email)) == email.lower()).first():
+        raise HTTPException(409, "Email già associata a un altro utente")
+    if cf and cf != user.codice_fiscale and db.query(User.id).filter(User.id != user.id, func.upper(func.trim(User.codice_fiscale)) == cf).first():
+        raise HTTPException(409, "Codice fiscale già associato a un altro utente: verificare eventuali duplicati")
+    user.nome, user.cognome, user.email, user.codice_fiscale = nome, cognome, email, cf
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "Email o codice fiscale già registrati")
+    db.refresh(user)
+    return anagrafica_operatore(user)
+
 
 @app.post("/admin/cantieri")
 def crea_cantiere(data: CantiereCreate, db: Session = Depends(get_db), admin: User = Depends(require_admin)):
@@ -1126,3 +1171,4 @@ from .cigo_domanda import router as cigo_domanda_router
 from .backup_gestionale import router as backup_gestionale_router
 app.include_router(cigo_domanda_router)
 app.include_router(backup_gestionale_router)
+

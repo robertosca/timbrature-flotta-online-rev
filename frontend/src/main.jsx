@@ -964,6 +964,36 @@ function AdminOperai() {
   const [operai, setOperai] = useState([]);
   const [cantieri, setCantieri] = useState([]);
   const [toast, setToast] = useState('');
+  const [edit, setEdit] = useState(null);
+  const [editError, setEditError] = useState('');
+  const [editBusy, setEditBusy] = useState(false);
+  const [editMessage, setEditMessage] = useState('');
+  const editRef = useRef(null);
+  useEffect(() => {
+    if (edit?.id) editRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [edit?.id]);
+
+  function apriAnagrafica(r) {
+    setEditError('');
+    setEditMessage('');
+    setEdit({ id: r.id, nome: r.nome, cognome: r.cognome, email: r.email, codice_fiscale: r.codice_fiscale || '' });
+  }
+
+  async function salvaAnagrafica(e) {
+    e.preventDefault();
+    setEditError('');
+    setEditBusy(true);
+    try {
+      const { id, ...dati } = edit;
+      const updated = await api('/admin/operai/' + id, { method: 'PUT', body: JSON.stringify(dati) });
+      setOperai(list => list.map(u => u.id === id ? updated : u));
+      setEdit(null);
+      setEditMessage('Anagrafica aggiornata. Lo storico e le assegnazioni restano invariati.');
+      load();
+    } catch (e) {
+      setEditError(e.message || 'Anagrafica non aggiornata');
+    } finally { setEditBusy(false); }
+  }
 
   const [form, setForm] = useState({
     nome: '',
@@ -1042,7 +1072,7 @@ function AdminOperai() {
 
   return (
     <>
-      <Topbar title="Operai" subtitle="Crea utenti e collega ogni operaio ai cantieri autorizzati." />
+      <Topbar title="Operai" subtitle="Crea e correggi gli operatori, gestisci le assegnazioni ai cantieri." />
 
       <section className="split">
         <form onSubmit={crea} className="panel form-panel">
@@ -1111,15 +1141,34 @@ function AdminOperai() {
           <p>Amministratori e operai abilitati.</p>
         </div>
 
-       
+        {editMessage && <div className="alert success" role="status">{editMessage}</div>}
+        {edit && <form ref={editRef} className="form-panel" onSubmit={salvaAnagrafica}>
+          <h3>Modifica anagrafica operatore</h3>
+          <div className="two">
+            <label>Nome<input required maxLength={150} value={edit.nome} onChange={e => setEdit({...edit, nome:e.target.value})}/></label>
+            <label>Cognome<input required maxLength={150} value={edit.cognome} onChange={e => setEdit({...edit, cognome:e.target.value})}/></label>
+          </div>
+          <div className="two">
+            <label>Email di accesso<input required maxLength={254} value={edit.email} onChange={e => setEdit({...edit, email:e.target.value})}/></label>
+            <label>Codice fiscale<input maxLength={50} value={edit.codice_fiscale} onChange={e => setEdit({...edit, codice_fiscale:e.target.value.toUpperCase()})}/></label>
+          </div>
+          <p>Se cambi l'email, l'operatore dovrà utilizzare quella nuova per accedere. Password, timbrature e assegnazioni non cambiano.</p>
+          {editError && <div className="alert danger" role="alert">{editError}</div>}
+          <div style={{display:'flex', gap:8}}>
+            <button type="submit" className="primary" disabled={editBusy}>{editBusy?'Salvataggio…':'Salva modifiche'}</button>
+            <button type="button" className="secondary" disabled={editBusy} onClick={() => setEdit(null)}>Annulla</button>
+          </div>
+        </form>}
         <Table
           rows={operai}
           cols={[
             { key: 'nome', label: 'Nome' },
             { key: 'cognome', label: 'Cognome' },
             { key: 'email', label: 'Email' },
+            { key: 'codice_fiscale', label: 'Codice fiscale' },
             { key: 'ruolo', label: 'Ruolo' },
             { key: 'attivo', label: 'Attivo' },
+            { key: 'azioni', label: 'Azioni', render: r => r.ruolo === 'operaio' ? <button className="secondary" disabled={editBusy} onClick={() => apriAnagrafica(r)}>✏️ Modifica</button> : '—' },
           ]}
         />
       </section>
@@ -1668,5 +1717,6 @@ createRoot(document.getElementById('root')).render(<App />);
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
 }
+
 
 
