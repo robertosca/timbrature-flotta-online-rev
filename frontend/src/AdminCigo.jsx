@@ -1,11 +1,11 @@
-import React,{useEffect,useState} from 'react';
+import React,{useEffect,useRef,useState} from 'react';
 import './cigo.css';
 import AdminCigoDomanda from './AdminCigoDomanda.jsx';
 const localDay=()=>new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Rome',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
 const labels={meteo_pioggia:['🌦','Pioggia rilevata · CIGO non configurata'],storico:['∅','Storico non disponibile via radar recente'],in_attesa:['◷','In attesa delle prossime ore'],potenziale:['🌧','Potenziale CIGO'],residuo:['🌦','Possibile impraticabilità residua'],incompleto:['?','Dati incompleti'],valutazione:['🌧','Valutazione specifica'],pioggia:['🌦','Pioggia sotto soglia'],asciutto:['☀','Nessuna pioggia nella fascia'],disattivo:['—','Monitoraggio non attivo'],futuro:['—','Giorno futuro']};
 const coverageLabels={completo:'Archivio giornaliero completo',parziale:'Archivio parziale',assente:'Dati non acquisiti',storico:'Storico non recuperabile automaticamente',in_attesa:'Giornata in corso',futuro:'Giorno futuro'};
 const categories={costruzione:'Costruzioni generali (2–3 mm)',scavi:'Scavi / movimento terra (1,5 mm)',finiture:'Finiture esterne (1 mm)',restauro:'Restauro specialistico – valutazione',protetto:'Lavorazione protetta – valutazione'};
-const sources={campania:'Centro Funzionale Campania',lazio:'Centro Funzionale Lazio','emilia-romagna':'ARPAE Emilia-Romagna','ance-campania':'ANCE Campania – bollettini',altro:'Altro ente istituzionale'};
+const sources={'radar-dpc':'Radar Protezione Civile (SRT1)',campania:'Centro Funzionale Campania',lazio:'Centro Funzionale Lazio','emilia-romagna':'ARPAE Emilia-Romagna','ance-campania':'ANCE Campania – bollettini',altro:'Altro ente istituzionale'};
 const stages={da_verificare:'Da verificare',esclusa:'Esclusa',confermata:'Confermata internamente',presentata:'Presentata',autorizzata:'Autorizzata INPS',respinta:'Respinta'};
 const mm=v=>v==null?'—':Number(v).toLocaleString('it-IT',{maximumFractionDigits:2})+' mm';
 const hh=n=>Math.floor(n/60)+':'+String(n%60).padStart(2,'0');
@@ -31,9 +31,17 @@ function Settings({site,save,close,busy}){
   <button className="cigo-primary" disabled={busy}>Salva impostazioni</button>
  </form>
 }
+function DurationInput({value,onChange,label,optional=false}){
+ const [draft,setDraft]=useState(value==null?'':hh(value));
+ const editing=useRef(false);
+ useEffect(()=>{if(!editing.current)setDraft(value==null?'':hh(value))},[value]);
+ const parse=s=>{if(!s.trim())return null;const m=s.trim().match(/^(\d{1,2})(?::([0-5]\d))?$/);if(!m)return undefined;const n=Number(m[1])*60+Number(m[2]||0);return n<=1440?n:undefined};
+ return <input type="text" inputMode="text" aria-label={label} placeholder={optional?'Da timbrature':'0:00'} style={{width:95}} value={draft} required={!optional} pattern="(?:(?:[01]?[0-9]|2[0-3])(?::[0-5][0-9])?|24(?::00)?)" title="Ore e minuti, per esempio 6:40 oppure 6" onChange={e=>{const s=e.target.value;setDraft(s);const v=parse(s);if(v!==undefined&&(v!==null||optional))onChange(v)}} onFocus={()=>{editing.current=true}} onBlur={()=>{editing.current=false;const v=parse(draft);if(v!==undefined)setDraft(v==null?'':hh(v))}}/>
+}
 function Detail({data,site,day,save,close,busy,upload,downloadDoc}){
- const [form,setForm]=useState(data.pratica||{...blank,fonte:data.config.fonte_regionale});
+ const [form,setForm]=useState(()=>{const initial=data.pratica||{...blank,fonte:data.config.fonte_regionale};return !initial.riferimento&&data.riferimento_radar?{...initial,fonte:'radar-dpc',riferimento:data.riferimento_radar}:initial});
  const set=(key,value)=>setForm(f=>({...f,[key]:value}));
+ const radar=()=>setForm(f=>({...f,fonte:'radar-dpc',riferimento:data.riferimento_radar||''}));
  const assigned=new Map(form.operai.map(w=>[w.id,w]));
  const alter=(id,key,val)=>setForm(f=>{let old=f.operai.find(w=>w.id===id)||{id,minuti:0,previsti:480};return {...f,operai:[...f.operai.filter(w=>w.id!==id),{...old,[key]:val}]}});
  const met=data.meteo, status=labels[met.stato_meteo]||labels.incompleto;
@@ -61,14 +69,14 @@ function Detail({data,site,day,save,close,busy,upload,downloadDoc}){
    <div className="cigo-fields">
    <label>Stato pratica<select value={form.stato} onChange={e=>set('stato',e.target.value)}>{Object.entries(stages).map(([v,n])=><option value={v} key={v}>{n}</option>)}</select></label>
    <label>Lavorazione interrotta<input value={form.lavorazione} onChange={e=>set('lavorazione',e.target.value)} maxLength={500}/></label>
-   <label>Fonte della verifica<select value={form.fonte} onChange={e=>set('fonte',e.target.value)}>{Object.entries(sources).map(([v,n])=><option key={v} value={v}>{n}</option>)}</select>{source?.[1]&&<a href={source[1]} target="_blank" rel="noreferrer">Apri portale ufficiale</a>}</label>
-   <label>Riferimento bollettino / protocollo<input value={form.riferimento} onChange={e=>set('riferimento',e.target.value)} maxLength={1000}/></label>
+   <label>Fonte della verifica<select value={form.fonte} onChange={e=>{if(e.target.value==='radar-dpc')radar();else setForm(f=>({...f,fonte:e.target.value,riferimento:''}))}}>{Object.entries(sources).map(([v,n])=><option key={v} value={v}>{n}</option>)}</select>{source?.[1]&&<a href={source[1]} target="_blank" rel="noreferrer">Apri portale ufficiale</a>}</label>
+   <label>Riferimento meteo / bollettino<textarea rows={3} value={form.fonte==='radar-dpc'?(data.riferimento_radar||'Nessun dato radar disponibile'):form.riferimento} readOnly={form.fonte==='radar-dpc'} onChange={e=>set('riferimento',e.target.value)} maxLength={1000}/><button type="button" disabled={!data.riferimento_radar} onClick={radar}>Usa automaticamente i dati radar</button></label>
    <label className="cigo-wide">Motivazione, orari di sospensione effettiva e condizioni del cantiere<textarea rows={3} value={form.motivazione} onChange={e=>set('motivazione',e.target.value)} maxLength={4000}/></label>
    </div>
-   <h4>Operai assegnati o presenti</h4>
-   <div className="cigo-scroll"><table><thead><tr><th>Operaio</th><th>Lavorate cantiere</th><th>Lavorate giornata</th><th>CIGO altri cantieri</th><th>Turno previsto (min)</th><th>CIGO (min)</th></tr></thead><tbody>
-   {data.operai.map(w=>{const a=assigned.get(w.id);return <tr key={w.id}><td>{w.nome}{w.presenza_incompleta&&<small className="cigo-warning"> · Presenza incompleta</small>}</td><td>{hh(Math.round(w.ore_cantiere*60))}</td><td>{hh(Math.round(w.ore_giornata*60))}</td><td>{hh(w.minuti_altre_cigo)}</td><td><input aria-label={'Turno previsto '+w.nome} type="number" min="0" max="1440" step="1" value={a?.previsti??480} onChange={e=>alter(w.id,'previsti',Number(e.target.value))}/></td><td><input aria-label={'Minuti CIGO '+w.nome} type="number" min="0" max="1440" step="1" value={a?.minuti??0} onChange={e=>alter(w.id,'minuti',Number(e.target.value))}/> <small>{hh(a?.minuti??0)}</small></td></tr>})}
-   {!data.operai.length&&<tr><td colSpan="6">Nessun operaio assegnato o presente in questa giornata.</td></tr>}
+   <h4>Operai assegnati o presenti</h4><p className="cigo-muted">Inserisci ore in formato H:MM (es. 6:40). Le timbrature sono un riscontro di presenza: se non coincidono con il lavoro effettivo, indica le ore realmente lavorate nell’intera giornata (anche in altri cantieri) e motivale. La verifica non modifica le timbrature né le paghe: riconciliare il prospetto prima dell’invio.</p>
+   <div className="cigo-scroll"><table><thead><tr><th>Operaio</th><th>Timbrature cantiere</th><th>Timbrature giornata</th><th>CIGO altri cantieri</th><th>Turno previsto (h:mm)</th><th>Ore effettive verificate (h:mm)</th><th>Motivo verifica</th><th>CIGO (h:mm)</th></tr></thead><tbody>
+   {data.operai.map(w=>{const a=assigned.get(w.id);return <tr key={w.id}><td>{w.nome}{w.presenza_incompleta&&<small className="cigo-warning"> · Presenza incompleta</small>}</td><td>{hh(Math.round(w.ore_cantiere*60))}</td><td>{hh(Math.round(w.ore_giornata*60))}</td><td>{hh(w.minuti_altre_cigo)}</td><td><DurationInput label={'Turno previsto '+w.nome} value={a?.previsti??480} onChange={v=>alter(w.id,'previsti',v)}/></td><td><DurationInput optional label={'Ore effettive '+w.nome} value={a?.minuti_effettivi??null} onChange={v=>alter(w.id,'minuti_effettivi',v)}/></td><td><input aria-label={'Motivo verifica '+w.nome} value={a?.nota_effettivi||''} onChange={e=>alter(w.id,'nota_effettivi',e.target.value)} maxLength={1000} placeholder="Motivo verificato" style={{minWidth:140}}/></td><td><DurationInput label={'Ore CIGO '+w.nome} value={a?.minuti??0} onChange={v=>alter(w.id,'minuti',v)}/></td></tr>})}
+   {!data.operai.length&&<tr><td colSpan="8">Nessun operaio assegnato o presente in questa giornata.</td></tr>}
    </tbody></table></div>
    <p>Totale CIGO registrato: <strong>{hh(form.operai.reduce((n,w)=>n+w.minuti,0))}</strong></p>
    <button className="cigo-primary" disabled={busy||day>localDay()}>Salva scheda CIGO</button>
