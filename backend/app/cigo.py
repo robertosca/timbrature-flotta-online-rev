@@ -172,7 +172,7 @@ class Settings(BaseModel):
     inizio:str=Field(pattern=r"^(?:[01][0-9]|2[0-3]):00$")
     fine:str=Field(pattern=r"^(?:[01][0-9]|2[0-3]):00$")
     soglia_mm:float|None=Field(default=None,ge=0.1,le=500,allow_inf_nan=False)
-    fonte_regionale: Literal["campania","lazio","emilia-romagna","ance-campania","altro"]="altro"
+    fonte_regionale: Literal["campania","lazio","emilia-romagna","ance-campania","altro","radar-dpc"]="altro"
     @model_validator(mode="after")
     def check(self):
         if self.fine<=self.inizio: raise ValueError("Fascia oraria non valida")
@@ -306,10 +306,13 @@ def employees(db,s,day):
     ids=assigned|{p.operaio_id for p in local}
     if not ids: return []
     all_p=db.query(PresenzaGiornaliera).filter(PresenzaGiornaliera.operaio_id.in_(ids),PresenzaGiornaliera.data==day).all()
-    other={}
+    other={}; other_verified={}
     for r in db.query(Review).filter(Review.giorno==day,Review.cantiere_id!=s.id,Review.stato.in_(["confermata","presentata","autorizzata"])).all():
-        for w in json.loads(r.operai_json): other[w["id"]]=other.get(w["id"],0)+w["minuti"]
-    return [{"id":u.id,"nome":u.cognome+" "+u.nome,"ore_cantiere":sum(ore_nette(p) for p in local if p.operaio_id==u.id),"ore_giornata":sum(ore_nette(p) for p in all_p if p.operaio_id==u.id),"presenza_incompleta":any(not(p.valida and p.ingresso and p.uscita) for p in all_p if p.operaio_id==u.id),"minuti_altre_cigo":other.get(u.id,0)} for u in db.query(User).filter(User.id.in_(ids),User.ruolo=="operaio").order_by(User.cognome,User.nome).all()]
+        for w in json.loads(r.operai_json):
+            other[w["id"]]=other.get(w["id"],0)+w["minuti"]
+            if w["minuti"] and w.get("minuti_effettivi") is not None:
+                other_verified.setdefault(w["id"],set()).add(w["minuti_effettivi"])
+    return [{"id":u.id,"nome":u.cognome+" "+u.nome,"ore_cantiere":sum(ore_nette(p) for p in local if p.operaio_id==u.id),"ore_giornata":sum(ore_nette(p) for p in all_p if p.operaio_id==u.id),"presenza_incompleta":any(not(p.valida and p.ingresso and p.uscita) for p in all_p if p.operaio_id==u.id),"minuti_altre_cigo":other.get(u.id,0),"effettivi_verificati_altrove":sorted(other_verified.get(u.id,set()))} for u in db.query(User).filter(User.id.in_(ids),User.ruolo=="operaio").order_by(User.cognome,User.nome).all()]
 
 @router.get("/giornata/{cid}/{giorno}")
 def detail(cid:int,giorno:date,db:Session=Depends(get_db)):
@@ -318,18 +321,51 @@ def detail(cid:int,giorno:date,db:Session=Depends(get_db)):
     endmonth=giorno.replace(day=1)+timedelta(days=32); endmonth=endmonth.replace(day=1)
     deadline=endmonth.replace(day=monthrange(endmonth.year,endmonth.month)[1])
     by={o.end_utc:o for o in obs}
-    return {"config":cfg,"meteo":daily(db,s,giorno,cfg),"fonte_radar":SOURCE,"url_radar":ORIGIN,"fonti_regionali":REGIONAL,"scadenza_indicativa":deadline.isoformat(),"ore":[{"end_utc":h,"inizio":local_interval(h)[0].isoformat(),"fine":local_interval(h)[1].isoformat(),"mm":by[h].mm if h in by else None,"raster":by[h].raster if h in by else None,"sha256":by[h].sha256 if h in by else None} for h in day_hours(giorno)],"operai":employees(db,s,giorno),"pratica":review_dict(r),"documenti":[{"id":e.id,"nome":e.filename,"sha256":e.digest,"caricato":e.created} for e in db.query(Evidence.id,Evidence.filename,Evidence.digest,Evidence.created).filter(Evidence.cantiere_id==cid,Evidence.giorno==giorno).all()]}
+    meteo=daily(db,s,giorno,cfg)
+    return {"config":cfg,"meteo":meteo,"riferimento_radar":radar_reference(s,giorno,meteo,cfg),"fonte_radar":SOURCE,"url_radar":ORIGIN,"fonti_regionali":REGIONAL,"scadenza_indicativa":deadline.isoformat(),"ore":[{"end_utc":h,"inizio":local_interval(h)[0].isoformat(),"fine":local_interval(h)[1].isoformat(),"mm":by[h].mm if h in by else None,"raster":by[h].raster if h in by else None,"sha256":by[h].sha256 if h in by else None} for h in day_hours(giorno)],"operai":employees(db,s,giorno),"pratica":review_dict(r),"documenti":[{"id":e.id,"nome":e.filename,"sha256":e.digest,"caricato":e.created} for e in db.query(Evidence.id,Evidence.filename,Evidence.digest,Evidence.created).filter(Evidence.cantiere_id==cid,Evidence.giorno==giorno).all()]}
+
+def radar_reference(s,giorno,meteo,cfg):
+    if meteo.get("mm_giorno") is None and meteo.get("mm_turno") is None:
+        return ""
+    def mm(v): return "non disponibile" if v is None else f"{v:.2f} mm".replace(".",",")
+    return (f"{SOURCE} – {giorno:%d/%m/%Y} – {s.nome[:180]}. "
+            f"Fascia {cfg['inizio']}–{cfg['fine']}: {mm(meteo.get('mm_turno'))}, "
+            f"{meteo.get('ore_disponibili',0)}/{meteo.get('ore_attese',0)} ore disponibili. "
+            f"Giornata: {mm(meteo.get('mm_giorno'))}, "
+            f"{meteo.get('ore_giorno_disponibili',0)}/{meteo.get('ore_giorno_attese',0)} ore disponibili. "
+            f"Fonte {ORIGIN}. Somme delle sole ore disponibili; dato radar, non bollettino certificato.")
+
+def effective_minutes(w,a):
+    # A verified daily override does not modify punches or payroll.
+    # It must explicitly document the actual work (including other sites).
+    if w.get("minuti_effettivi") is not None:
+        if not str(w.get("nota_effettivi") or "").strip():
+            raise ValueError("Motivare la verifica delle ore effettive")
+        return w["minuti_effettivi"]
+    if a.get("presenza_incompleta"):
+        raise ValueError("Presenza incompleta: verificare le ore effettive e motivare")
+    return a["ore_giornata"]*60
+
+def validate_worker_minutes(w,a):
+    worked=effective_minutes(w,a)
+    if any(abs(worked-v)>1e-6 for v in a.get("effettivi_verificati_altrove",[])):
+        raise ValueError("Ore effettive giornaliere discordanti con altra scheda CIGO: riconciliare prima")
+    if w["minuti"]+a["minuti_altre_cigo"]+worked>w["previsti"]+1e-6:
+        raise ValueError("Ore effettive e CIGO (anche altri cantieri) oltre il turno previsto")
+    return worked
 
 class Worker(BaseModel):
     id:int
     minuti:int=Field(ge=0,le=1440)
     previsti:int=Field(ge=0,le=1440)
+    minuti_effettivi:int|None=Field(default=None,ge=0,le=1440)
+    nota_effettivi:str=Field(default="",max_length=1000)
 
 class ReviewInput(BaseModel):
     stato:Literal["da_verificare","esclusa","confermata","presentata","autorizzata","respinta"]
     motivazione:str=Field(default="",max_length=4000)
     lavorazione:str=Field(default="",max_length=500)
-    fonte:Literal["campania","lazio","emilia-romagna","ance-campania","altro"]="altro"
+    fonte:Literal["campania","lazio","emilia-romagna","ance-campania","altro","radar-dpc"]="altro"
     riferimento:str=Field(default="",max_length=1000)
     operai:list[Worker]=Field(default_factory=list,max_length=500)
     updated:str|None=None
@@ -348,18 +384,22 @@ def save_review(cid:int,giorno:date,data:ReviewInput,db:Session=Depends(get_db),
     allowed={w["id"]:w for w in employees(db,s,giorno)}
     if len(set(w.id for w in data.operai))!=len(data.operai): raise HTTPException(400,"Operai duplicati")
     active=data.stato in ("confermata","presentata","autorizzata")
+    cfg=config_dict(db,s); meteo=daily(db,s,giorno,cfg)
+    if data.fonte=="radar-dpc":
+        data.riferimento=radar_reference(s,giorno,meteo,cfg)
     if active and (not data.motivazione.strip() or not data.lavorazione.strip() or not data.riferimento.strip() or not any(w.minuti for w in data.operai)):
         raise HTTPException(400,"Indicare sospensione effettiva, lavorazione, riferimento meteo e ore confermate")
     for w in data.operai:
         if w.id not in allowed: raise HTTPException(400,"Operaio non assegnato o presente in cantiere")
         a=allowed[w.id]
         if w.minuti>w.previsti: raise HTTPException(400,"Ore CIGO oltre il turno previsto")
-        if active and w.minuti and (a["presenza_incompleta"] or w.minuti+a["minuti_altre_cigo"]+a["ore_giornata"]*60>w.previsti+1e-6):
-            raise HTTPException(400,"Ore incompatibili con presenze o CIGO di altri cantieri: "+a["nome"])
+        if active and w.minuti:
+            try: validate_worker_minutes(w.model_dump(),a)
+            except ValueError as exc: raise HTTPException(400,a["nome"]+": "+str(exc))
     if r is None: r=Review(cantiere_id=cid,giorno=giorno)
     for k in ("stato","motivazione","lavorazione","fonte","riferimento"):setattr(r,k,getattr(data,k))
     r.operai_json=json.dumps([w.model_dump() for w in data.operai])
-    r.meteo_json=json.dumps({"fonte":SOURCE,"config":config_dict(db,s),"riepilogo":daily(db,s,giorno),"raster":[{"end":o.end_utc,"mm":o.mm,"key":o.raster,"sha256":o.sha256} for o in observed(db,s,giorno)]})
+    r.meteo_json=json.dumps({"fonte":SOURCE,"config":cfg,"riepilogo":meteo,"raster":[{"end":o.end_utc,"mm":o.mm,"key":o.raster,"sha256":o.sha256} for o in observed(db,s,giorno)]})
     r.updated=now();db.add(r);audit(db,admin,cid,giorno,"pratica",{"prima":previous,"dopo":review_dict(r)});db.commit()
     return review_dict(r)
 
@@ -369,7 +409,7 @@ def safe_excel(s):
 @router.get("/export")
 def export(mese:str,db:Session=Depends(get_db)):
     days=month_days(mese);wb=Workbook();ws=wb.active;ws.title="Pratiche CIGO"
-    ws.append(["Data","Cantiere","Operaio","Stato","Ore previste","Ore lavorate oggi (attuali)","Ore CIGO registrate","Lavorazione","Motivazione","Fonte / riferimento","Scadenza da verificare"])
+    ws.append(["Data","Cantiere","Operaio","Stato","Ore previste","Ore da timbrature (attuali)","Ore CIGO registrate","Lavorazione","Motivazione","Fonte / riferimento","Scadenza da verificare","Ore effettive verificate (se inserite)","Motivazione verifica"])
     total=wb.create_sheet("Totali per operaio");total.append(["Operaio","Ore confermate","Ore presentate","Ore autorizzate","Totale attivo"])
     rel=wb.create_sheet("Schede relazione");rel.append(["Data","Cantiere","Stato","Lavorazione","Motivazione / orari","Fonte","Riferimento","Meteo al salvataggio (mm fascia)","Ore rilevate","Ore attese","Nota"])
     docs=wb.create_sheet("Documenti");docs.append(["Giorno","Cantiere","File","SHA256","Archiviato UTC"])
@@ -387,8 +427,8 @@ def export(mese:str,db:Session=Depends(get_db)):
                 t[["confermata","presentata","autorizzata"].index(r.stato)+1]+=w["minuti"]
             end=(r.giorno.replace(day=1)+timedelta(days=32)).replace(day=1)
             deadline=end.replace(day=monthrange(end.year,end.month)[1])
-            ws.append([r.giorno,safe_excel(s.nome),safe_excel(u.cognome+" "+u.nome) if u else "",r.stato,w["previsti"]/1440,a.get("ore_giornata",0)/24,w["minuti"]/1440,safe_excel(r.lavorazione),safe_excel(r.motivazione),safe_excel(REGIONAL[r.fonte][0]+" / "+r.riferimento),deadline])
-            for i in (5,6,7): ws.cell(ws.max_row,i).number_format="[h]:mm"
+            ws.append([r.giorno,safe_excel(s.nome),safe_excel(u.cognome+" "+u.nome) if u else "",r.stato,w["previsti"]/1440,a.get("ore_giornata",0)/24,w["minuti"]/1440,safe_excel(r.lavorazione),safe_excel(r.motivazione),safe_excel(REGIONAL[r.fonte][0]+" / "+r.riferimento),deadline,w["minuti_effettivi"]/1440 if w.get("minuti_effettivi") is not None else None,safe_excel(w.get("nota_effettivi",""))])
+            for i in (5,6,7,12): ws.cell(ws.max_row,i).number_format="[h]:mm"
     for v in sorted(totals.values(),key=lambda x:x[0]):
         total.append([safe_excel(v[0]),*[n/1440 for n in v[1:]],sum(v[1:])/1440])
         for i in range(2,6): total.cell(total.max_row,i).number_format="[h]:mm"

@@ -14,6 +14,7 @@ ORIGIN = "https://radar.protezionecivile.it"
 DOC = "https://dpc-radar.readthedocs.io/it/radar_v2/"
 SOURCE = "Radar-DPC SRT1 (CC-BY-SA)"
 REGIONAL = {
+    "radar-dpc": (SOURCE, ORIGIN),
     "campania": ("Centro Funzionale Campania", "https://centrofunzionale.regione.campania.it/dati"),
     "lazio": ("Centro Funzionale Lazio", "https://www.regione.lazio.it/protezione-civile/centro-funzionale-regionale/rete-idrometeorologica"),
     "emilia-romagna": ("ARPAE", "https://dati.arpae.it/"),
