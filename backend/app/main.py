@@ -1120,3 +1120,9 @@ def assenze_multiple(uid:int, data:dict, db:Session=Depends(get_db), admin:User=
 from .cigo import router as cigo_router, scheduler as cigo_scheduler
 app.include_router(cigo_router)
 app.include_router(cigo_scheduler)
+
+# Predisposizione CIGO e backup: sola area amministratore.
+from .cigo_domanda import router as cigo_domanda_router
+from .backup_gestionale import router as backup_gestionale_router
+app.include_router(cigo_domanda_router)
+app.include_router(backup_gestionale_router)

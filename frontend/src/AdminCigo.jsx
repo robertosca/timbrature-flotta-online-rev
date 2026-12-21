@@ -1,5 +1,6 @@
 import React,{useEffect,useState} from 'react';
 import './cigo.css';
+import AdminCigoDomanda from './AdminCigoDomanda.jsx';
 const localDay=()=>new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Rome',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
 const labels={meteo_pioggia:['🌦','Pioggia rilevata · CIGO non configurata'],storico:['∅','Storico non disponibile via radar recente'],in_attesa:['◷','In attesa delle prossime ore'],potenziale:['🌧','Potenziale CIGO'],residuo:['🌦','Possibile impraticabilità residua'],incompleto:['?','Dati incompleti'],valutazione:['🌧','Valutazione specifica'],pioggia:['🌦','Pioggia sotto soglia'],asciutto:['☀','Nessuna pioggia nella fascia'],disattivo:['—','Monitoraggio non attivo'],futuro:['—','Giorno futuro']};
 const coverageLabels={completo:'Archivio giornaliero completo',parziale:'Archivio parziale',assente:'Dati non acquisiti',storico:'Storico non recuperabile automaticamente',in_attesa:'Giornata in corso',futuro:'Giorno futuro'};
@@ -110,6 +111,7 @@ export default function AdminCigo({api,apiBase,authHeaders}){
   </tbody></table></div>
   <div className="cigo-legend">{Object.entries(labels).filter(([k])=>k!=='futuro').map(([k,[i,l]])=><span key={k}>{i} {l}</span>)}<span>◩ Bordo tratteggiato: archivio non completo</span><span>● Scheda amministrativa</span></div>
  </section>
+ <AdminCigoDomanda key={month} api={api} apiBase={apiBase} authHeaders={authHeaders} rows={rows} month={month}/>
  {setting&&<Settings key={setting.id} site={setting} busy={busy} close={()=>setSetting(null)} save={form=>run(async()=>{await api('/admin/cigo/cantieri/'+setting.id,{method:'PUT',body:JSON.stringify(form)});setSetting(null);await reload();setMessage('Configurazione salvata')})}/>}
  {detail&&selected&&<Detail key={selected.site.id+selected.day+(detail.pratica?.updated||'')} data={detail} site={selected.site} day={selected.day} upload={file=>run(async()=>{let body=new FormData();body.append('file',file);let r=await fetch(apiBase+'/admin/cigo/documenti/'+selected.site.id+'/'+selected.day,{method:'POST',headers:authHeaders(),body});if(!r.ok)throw Error((await r.json()).detail||'Caricamento non riuscito');setDetail(await api('/admin/cigo/giornata/'+selected.site.id+'/'+selected.day));setMessage('Documento archiviato')})} downloadDoc={doc=>run(async()=>{let r=await fetch(apiBase+'/admin/cigo/documenti/'+doc.id,{headers:authHeaders()});if(!r.ok)throw Error('Documento non disponibile');let u=URL.createObjectURL(await r.blob()),a=document.createElement('a');a.href=u;a.download=doc.nome;a.click();setTimeout(()=>URL.revokeObjectURL(u),1000)})} busy={busy} close={()=>{setDetail(null);setSelected(null)}} save={form=>run(async()=>{await api('/admin/cigo/giornata/'+selected.site.id+'/'+selected.day,{method:'PUT',body:JSON.stringify(form)});setDetail(await api('/admin/cigo/giornata/'+selected.site.id+'/'+selected.day));await reload();setMessage('Scheda salvata')})}/>}
  </div>
