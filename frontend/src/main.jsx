@@ -5,6 +5,7 @@ import 'leaflet/dist/leaflet.css';
 import './style.css';
 import MieOre from './MieOre.jsx';
 import AdminCigo from './AdminCigo.jsx';
+import AdminBackup from './AdminBackup.jsx';
 import { hhmm, sommaOre } from './durate.mjs';
 import L from 'leaflet';
 delete L.Icon.Default.prototype._getIconUrl;
@@ -24,6 +25,7 @@ const menu = [
   ['flotta', '🚗', 'Autovetture'],
   ['report', '📊', 'Report paghe'],
   ['cigo', '🌧️', 'CIGO meteo'],
+  ['backup', '💾', 'Backup'],
 ];
 
 function authHeaders() {
@@ -1641,6 +1643,7 @@ function Admin({ user, setSession }) {
         {tab === 'flotta' && <AdminFlotta />}
         {tab === 'report' && <AdminReport />}
         {tab === 'cigo' && <AdminCigo api={api} apiBase={API} authHeaders={authHeaders} />}
+        {tab === 'backup' && <AdminBackup apiBase={API} authHeaders={authHeaders} />}
       </main>
     </div>
   );
