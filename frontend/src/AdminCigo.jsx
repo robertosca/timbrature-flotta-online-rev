@@ -43,6 +43,15 @@ function Detail({data,site,day,save,close,busy,upload,downloadDoc}){
  const set=(key,value)=>setForm(f=>({...f,[key]:value}));
  const radar=()=>setForm(f=>({...f,fonte:'radar-dpc',riferimento:data.riferimento_radar||''}));
  const assigned=new Map(form.operai.map(w=>[w.id,w]));
+ const [extraIds,setExtraIds]=useState([]);
+ const [extraId,setExtraId]=useState('');
+ const extraCandidates=data.operai_aggiungibili||[];
+ const visibleWorkers=[...data.operai,...extraCandidates.filter(w=>extraIds.includes(w.id))];
+ const availableWorkers=extraCandidates.filter(w=>!extraIds.includes(w.id));
+ const punchCount=data.operai.filter(w=>w.ha_timbrato!==false).length;
+ const nameKey=w=>w.nome.trim().toLocaleUpperCase('it-IT');
+ const allCandidates=[...data.operai,...extraCandidates];
+ const duplicateName=w=>allCandidates.filter(c=>nameKey(c)===nameKey(w)).length>1;
  const alter=(id,key,val)=>setForm(f=>{let old=f.operai.find(w=>w.id===id)||{id,minuti:0,previsti:480};return {...f,operai:[...f.operai.filter(w=>w.id!==id),{...old,[key]:val}]}});
  const met=data.meteo, status=labels[met.stato_meteo]||labels.incompleto;
  const source=data.fonti_regionali[form.fonte];
@@ -73,11 +82,23 @@ function Detail({data,site,day,save,close,busy,upload,downloadDoc}){
    <label>Riferimento meteo / bollettino<textarea rows={3} value={form.fonte==='radar-dpc'?(data.riferimento_radar||'Nessun dato radar disponibile'):form.riferimento} readOnly={form.fonte==='radar-dpc'} onChange={e=>set('riferimento',e.target.value)} maxLength={1000}/><button type="button" disabled={!data.riferimento_radar} onClick={radar}>Usa automaticamente i dati radar</button></label>
    <label className="cigo-wide">Motivazione, orari di sospensione effettiva e condizioni del cantiere<textarea rows={3} value={form.motivazione} onChange={e=>set('motivazione',e.target.value)} maxLength={4000}/></label>
    </div>
-   <h4>Operai assegnati o presenti</h4><p className="cigo-muted">Inserisci ore in formato H:MM (es. 6:40). Le timbrature sono un riscontro di presenza: se non coincidono con il lavoro effettivo, indica le ore realmente lavorate nell’intera giornata (anche in altri cantieri) e motivale. La verifica non modifica le timbrature né le paghe: riconciliare il prospetto prima dell’invio.</p>
+   <h4>Operai che hanno timbrato nel cantiere ({punchCount})</h4>
+   <p className="cigo-muted">Elenco del {fmtDate(day)}. Gli operai senza timbratura già registrati nella scheda rimangono visibili e contrassegnati.</p><p className="cigo-muted">Inserisci ore in formato H:MM (es. 6:40). Le timbrature sono un riscontro di presenza: se non coincidono con il lavoro effettivo, indica le ore realmente lavorate nell’intera giornata (anche in altri cantieri) e motivale. La verifica non modifica le timbrature né le paghe: riconciliare il prospetto prima dell’invio.</p>
    <div className="cigo-scroll"><table><thead><tr><th>Operaio</th><th>Timbrature cantiere</th><th>Timbrature giornata</th><th>CIGO altri cantieri</th><th>Turno previsto (h:mm)</th><th>Ore effettive verificate (h:mm)</th><th>Motivo verifica</th><th>CIGO (h:mm)</th></tr></thead><tbody>
-   {data.operai.map(w=>{const a=assigned.get(w.id);return <tr key={w.id}><td>{w.nome}{w.presenza_incompleta&&<small className="cigo-warning"> · Presenza incompleta</small>}</td><td>{hh(Math.round(w.ore_cantiere*60))}</td><td>{hh(Math.round(w.ore_giornata*60))}</td><td>{hh(w.minuti_altre_cigo)}</td><td><DurationInput label={'Turno previsto '+w.nome} value={a?.previsti??480} onChange={v=>alter(w.id,'previsti',v)}/></td><td><DurationInput optional label={'Ore effettive '+w.nome} value={a?.minuti_effettivi??null} onChange={v=>alter(w.id,'minuti_effettivi',v)}/></td><td><input aria-label={'Motivo verifica '+w.nome} value={a?.nota_effettivi||''} onChange={e=>alter(w.id,'nota_effettivi',e.target.value)} maxLength={1000} placeholder="Motivo verificato" style={{minWidth:140}}/></td><td><DurationInput label={'Ore CIGO '+w.nome} value={a?.minuti??0} onChange={v=>alter(w.id,'minuti',v)}/></td></tr>})}
-   {!data.operai.length&&<tr><td colSpan="8">Nessun operaio assegnato o presente in questa giornata.</td></tr>}
+   {visibleWorkers.map(w=>{const a=assigned.get(w.id);return <tr key={w.id}><td>{w.nome}{duplicateName(w)&&<small> · ID {w.id}</small>}{w.ha_timbrato===false&&<small className="cigo-warning"> · Senza timbratura (verificare)</small>}{w.presenza_incompleta&&<small className="cigo-warning"> · Presenza incompleta</small>}</td><td>{hh(Math.round(w.ore_cantiere*60))}</td><td>{hh(Math.round(w.ore_giornata*60))}</td><td>{hh(w.minuti_altre_cigo)}</td><td><DurationInput label={'Turno previsto '+w.nome} value={a?.previsti??480} onChange={v=>alter(w.id,'previsti',v)}/></td><td><DurationInput optional label={'Ore effettive '+w.nome} value={a?.minuti_effettivi??null} onChange={v=>alter(w.id,'minuti_effettivi',v)}/></td><td><input aria-label={'Motivo verifica '+w.nome} value={a?.nota_effettivi||''} onChange={e=>alter(w.id,'nota_effettivi',e.target.value)} maxLength={1000} placeholder="Motivo verificato" style={{minWidth:140}}/></td><td><DurationInput label={'Ore CIGO '+w.nome} value={a?.minuti??0} onChange={v=>alter(w.id,'minuti',v)}/></td></tr>})}
+   {!visibleWorkers.length&&<tr><td colSpan="8">Nessuna timbratura registrata in questo cantiere per la data selezionata.</td></tr>}
    </tbody></table></div>
+   {availableWorkers.length>0&&<details style={{marginTop:12}}>
+     <summary>Aggiungi operaio senza timbratura (solo se necessario)</summary>
+     <p className="cigo-muted">Utilizzare per una sospensione verificata prima dell'ingresso o altre situazioni documentate; non assegnare ore automaticamente.</p>
+     <div style={{display:'flex',gap:8,flexWrap:'wrap'}}>
+       <select aria-label="Operaio senza timbratura" value={extraId} onChange={e=>setExtraId(e.target.value)}>
+         <option value="">Seleziona operaio assegnato</option>
+         {availableWorkers.map(w=><option key={w.id} value={w.id}>{w.nome} · ID {w.id}</option>)}
+       </select>
+       <button type="button" disabled={busy||!extraId} onClick={()=>{setExtraIds(ids=>[...ids,Number(extraId)]);setExtraId('')}}>Aggiungi</button>
+     </div>
+   </details>}
    <p>Totale CIGO registrato: <strong>{hh(form.operai.reduce((n,w)=>n+w.minuti,0))}</strong></p>
    <button className="cigo-primary" disabled={busy||day>localDay()}>Salva scheda CIGO</button>
   </form>
@@ -124,3 +145,4 @@ export default function AdminCigo({api,apiBase,authHeaders}){
  {detail&&selected&&<Detail key={selected.site.id+selected.day+(detail.pratica?.updated||'')} data={detail} site={selected.site} day={selected.day} upload={file=>run(async()=>{let body=new FormData();body.append('file',file);let r=await fetch(apiBase+'/admin/cigo/documenti/'+selected.site.id+'/'+selected.day,{method:'POST',headers:authHeaders(),body});if(!r.ok)throw Error((await r.json()).detail||'Caricamento non riuscito');setDetail(await api('/admin/cigo/giornata/'+selected.site.id+'/'+selected.day));setMessage('Documento archiviato')})} downloadDoc={doc=>run(async()=>{let r=await fetch(apiBase+'/admin/cigo/documenti/'+doc.id,{headers:authHeaders()});if(!r.ok)throw Error('Documento non disponibile');let u=URL.createObjectURL(await r.blob()),a=document.createElement('a');a.href=u;a.download=doc.nome;a.click();setTimeout(()=>URL.revokeObjectURL(u),1000)})} busy={busy} close={()=>{setDetail(null);setSelected(null)}} save={form=>run(async()=>{await api('/admin/cigo/giornata/'+selected.site.id+'/'+selected.day,{method:'PUT',body:JSON.stringify(form)});setDetail(await api('/admin/cigo/giornata/'+selected.site.id+'/'+selected.day));await reload();setMessage('Scheda salvata')})}/>}
  </div>
 }
+
